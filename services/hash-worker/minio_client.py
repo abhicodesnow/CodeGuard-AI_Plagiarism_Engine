@@ -153,6 +153,29 @@ class MinIOClient:
             content_type="application/json",
         )
 
+    def ensure_bucket(self, bucket: str) -> None:
+        """Create *bucket* if it does not exist (idempotent)."""
+        if not self._client.bucket_exists(bucket):
+            self._client.make_bucket(bucket)
+            logger.info("Created MinIO bucket: %s", bucket)
+
+    def put_text(
+        self,
+        bucket: str,
+        object_key: str,
+        text: str,
+        content_type: str = "text/plain; charset=utf-8",
+    ) -> None:
+        """Upload a UTF-8 text object (used for extracted source files)."""
+        raw = text.encode("utf-8")
+        self._client.put_object(
+            bucket_name=bucket,
+            object_name=object_key,
+            data=io.BytesIO(raw),
+            length=len(raw),
+            content_type=content_type,
+        )
+
     def health_check(self) -> bool:
         """Return True if MinIO is reachable, False otherwise. Never raises."""
         try:

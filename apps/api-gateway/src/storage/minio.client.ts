@@ -11,7 +11,7 @@ const client = new Minio.Client({
   port: parseInt((process.env.MINIO_PORT || '9000').toString().trim(), 10),
   useSSL: (process.env.MINIO_USE_SSL || 'false').trim() === 'true',
   accessKey: (process.env.MINIO_ACCESS_KEY || 'codeguard').trim(),
-  secretKey: (process.env.MINIO_SECRET_KEY || 'codeguard-secret').trim(),
+  secretKey: (process.env.MINIO_SECRET_KEY || 'codeguard-secret-change-in-prod').trim(),
   region: 'us-east-1'
 });
 

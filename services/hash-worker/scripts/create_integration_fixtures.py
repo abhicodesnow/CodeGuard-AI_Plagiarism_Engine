@@ -1,19 +1,22 @@
-"""Create and upload the Phase 2 integration test ZIP to MinIO.
+"""Build the integration test ZIP: upload it to MinIO, or write it to a file.
 
 Usage:
+    # Write the ZIP to upload it in the web UI (no dependencies needed)
+    python scripts/create_integration_fixtures.py --out codeguard-fixture.zip
+
+    # Upload it to MinIO for the CLI path (main.py --zip); needs `minio`
     python scripts/create_integration_fixtures.py
 
-Requires: docker compose up (MinIO at localhost:9000)
+The upload needs MinIO at localhost:9000 (docker compose up).
 """
 
 from __future__ import annotations
 
+import argparse
 import io
 import os
-import sys
 import zipfile
-
-from minio import Minio
+from pathlib import Path
 
 # ── Test C++ files ────────────────────────────────────────────────────────────
 
@@ -128,8 +131,19 @@ int main() {
 }
 
 
+def build_zip() -> bytes:
+    """The fixture files as an in-memory ZIP."""
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
+        for name, content in INTEGRATION_FILES.items():
+            zf.writestr(name, content)
+    return buf.getvalue()
+
+
 def create_and_upload() -> None:
     """Create ZIP and upload to MinIO."""
+    from minio import Minio
+
     endpoint = os.getenv("MINIO_ENDPOINT", "localhost:9000")
     access_key = os.getenv("MINIO_ACCESS_KEY", "codeguard")
     secret_key = os.getenv("MINIO_SECRET_KEY", "codeguard-secret-change-in-prod")
@@ -140,13 +154,9 @@ def create_and_upload() -> None:
     if not client.bucket_exists(bucket):
         client.make_bucket(bucket)
 
-    # Create ZIP
-    buf = io.BytesIO()
-    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
-        for name, content in INTEGRATION_FILES.items():
-            zf.writestr(name, content)
-    zip_size = buf.tell()
-    buf.seek(0)
+    data = build_zip()
+    zip_size = len(data)
+    buf = io.BytesIO(data)
 
     object_key = "test-integration.zip"
     client.put_object(
@@ -165,5 +175,19 @@ def create_and_upload() -> None:
     print(f"  Run: python main.py --zip {bucket}/{object_key} --job-id test-001")
 
 
+def main(argv: list[str] | None = None) -> None:
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument(
+        "--out",
+        help="Write the ZIP to this path instead of uploading it (e.g. to upload it in the web UI)",
+    )
+    args = parser.parse_args(argv)
+    if args.out:
+        Path(args.out).write_bytes(build_zip())
+        print(f"✓ Wrote {args.out} ({len(INTEGRATION_FILES)} files)")
+    else:
+        create_and_upload()
+
+
 if __name__ == "__main__":
-    create_and_upload()
+    main()

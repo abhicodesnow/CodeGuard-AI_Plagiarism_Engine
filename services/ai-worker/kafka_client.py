@@ -124,6 +124,13 @@ def run_consumer_loop(handler: AsyncBatchHandler) -> None:
     consumer     = _make_consumer()
     dlq_producer = _make_dlq_producer()
 
+    # One event loop for the whole process. The handler's async resources
+    # (LLM HTTP client, semaphore, rate limiter) bind to the loop they are
+    # first used on, so a fresh asyncio.run() per batch would break them
+    # from the second batch on.
+    loop = asyncio.new_event_loop()
+    asyncio.set_event_loop(loop)
+
     consumer.subscribe(["suspicious-pairs"])
 
     # Accumulated batches: jobId → list of (message, payload)
@@ -168,7 +175,7 @@ def run_consumer_loop(handler: AsyncBatchHandler) -> None:
                                 job_id, _MAX_BATCH_SIZE,
                             )
                             _flush_job_batch(
-                                job_id, batches, consumer, dlq_producer, handler,
+                                job_id, batches, consumer, dlq_producer, handler, loop,
                             )
 
             # ── Flush stale batches (window expired) ───────────────────────────
@@ -177,7 +184,7 @@ def run_consumer_loop(handler: AsyncBatchHandler) -> None:
                 if (job_id in batches
                         and now - last_seen[job_id] >= _BATCH_WINDOW_SECONDS):
                     _flush_job_batch(
-                        job_id, batches, consumer, dlq_producer, handler,
+                        job_id, batches, consumer, dlq_producer, handler, loop,
                     )
                     last_seen.pop(job_id, None)
 
@@ -187,10 +194,11 @@ def run_consumer_loop(handler: AsyncBatchHandler) -> None:
             logger.info(
                 "Shutdown flush: job=%s (%d pairs)", job_id, len(batches[job_id])
             )
-            _flush_job_batch(job_id, batches, consumer, dlq_producer, handler)
+            _flush_job_batch(job_id, batches, consumer, dlq_producer, handler, loop)
 
         consumer.close()
         dlq_producer.flush(timeout=10)
+        loop.close()
         logger.info("AI worker consumer shut down cleanly")
 
 
@@ -200,11 +208,13 @@ def _flush_job_batch(
     consumer: Consumer,
     dlq_producer: Producer,
     handler: AsyncBatchHandler,
+    loop: asyncio.AbstractEventLoop | None = None,
 ) -> None:
     """
     Process and commit all messages for one job.
 
-    Runs the async batch handler synchronously via asyncio.run().
+    Runs the async batch handler to completion on ``loop`` (the consumer's
+    long-lived event loop; a temporary loop is used when None).
     On success: commit all offsets.
     On PermanentFailure: DLQ all messages, commit offsets.
     On transient Exception: exponential backoff retry, then DLQ.
@@ -223,7 +233,10 @@ def _flush_job_batch(
 
     while attempt < _MAX_RETRIES:
         try:
-            asyncio.run(handler(payloads))
+            if loop is None:
+                asyncio.run(handler(payloads))
+            else:
+                loop.run_until_complete(handler(payloads))
 
             # Success — commit all offsets in this batch
             for msg in messages:

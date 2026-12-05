@@ -1,12 +1,16 @@
 # docker-compose.yml
 #
-# CodeGuard Infrastructure — Phase 0
-# Only infra services. App services (api-gateway, hash-worker, ai-worker, frontend)
-# are added in later phases.
+# CodeGuard — full stack:
+#   infra: zookeeper, kafka (+ kafka-init), redis, minio (+ minio-init)
+#   apps:  api-gateway :4000, hash-worker, ai-worker, web :3000
+#
+#   docker compose up --build        → open http://localhost:3000
+#
+# The AI stage needs an OpenAI-compatible API key (LLM_API_KEY in .env). Without
+# one the pipeline still completes and every report is an INCONCLUSIVE fallback.
 
 # ─────────────────────────────────────────────────────────────────────────────
 # Shared environment snippets via YAML anchors.
-# These are referenced by app services added in later phases.
 # ─────────────────────────────────────────────────────────────────────────────
 x-infra-env: &infra-env
   KAFKA_BROKERS: kafka:9092
@@ -151,7 +155,8 @@ services:
 
   # ── MinIO ───────────────────────────────────────────────────────────────────
   minio:
-    image: minio/minio:RELEASE.2024-06-04T19-20-08Z
+    # Override with MINIO_IMAGE / MC_IMAGE (e.g. a mirror or a locally built image)
+    image: ${MINIO_IMAGE:-minio/minio:RELEASE.2024-06-04T19-20-08Z}
     container_name: codeguard-minio
     hostname: minio
     networks: [codeguard-net]
@@ -176,7 +181,7 @@ services:
 
   # ── MinIO Init ──────────────────────────────────────────────────────────────
   minio-init:
-    image: minio/mc:latest
+    image: ${MC_IMAGE:-minio/mc:latest}
     container_name: codeguard-minio-init
     networks: [codeguard-net]
     depends_on:
@@ -243,19 +248,19 @@ services:
     ports:
       - "4000:4000"
     depends_on:
-      kafka:
-        condition: service_healthy
+      # Topics and buckets must exist (topic auto-creation is off)
+      kafka-init:
+        condition: service_completed_successfully
+      minio-init:
+        condition: service_completed_successfully
       redis:
-        condition: service_healthy
-      minio:
         condition: service_healthy
     environment:
       <<: *infra-env
       PORT: "4000"
       NODE_ENV: production
-      DEFAULT_SIMILARITY_THRESHOLD: "0.70"
       API_MAX_UPLOAD_SIZE_MB: "500"
-      CORS_ORIGIN: "http://localhost:3000"
+      CORS_ORIGIN: ${CORS_ORIGIN:-http://localhost:3000}
     healthcheck:
       test: wget -qO- http://localhost:4000/health || exit 1
       interval: 15s
@@ -265,58 +270,87 @@ services:
     restart: unless-stopped
 
   # ── Hash Worker ──────────────────────────────────────────────────────────────
-  # ACTIVATE IN PHASE 2 — uncomment when services/hash-worker/src/main.py exists
-  #
-  # hash-worker:
-  #   build:
-  #     context: services/hash-worker
-  #     dockerfile: Dockerfile
-  #     target: runtime
-  #   container_name: codeguard-hash-worker
-  #   hostname: hash-worker
-  #   networks: [codeguard-net]
-  #   depends_on:
-  #     kafka:
-  #       condition: service_healthy
-  #     redis:
-  #       condition: service_healthy
-  #     minio:
-  #       condition: service_healthy
-  #   environment:
-  #     <<: *infra-env
-  #     WINNOW_K: ${WINNOW_K:-8}
-  #     WINNOW_W: ${WINNOW_W:-6}
-  #     MAX_FILE_SIZE_BYTES: ${MAX_FILE_SIZE_BYTES:-512000}
-  #     LOG_LEVEL: ${LOG_LEVEL:-info}
-  #   restart: unless-stopped
+  # submissions → AST fingerprints → LSH + Jaccard → suspicious-pairs
+  hash-worker:
+    build:
+      context: .
+      dockerfile: services/hash-worker/Dockerfile
+      target: runtime
+    container_name: codeguard-hash-worker
+    hostname: hash-worker
+    networks: [codeguard-net]
+    depends_on:
+      kafka-init:
+        condition: service_completed_successfully
+      minio-init:
+        condition: service_completed_successfully
+      redis:
+        condition: service_healthy
+    environment:
+      <<: *infra-env
+      # Used only when a job doesn't carry its own threshold (the web UI sends 0.70)
+      SUSPICIOUS_PAIR_THRESHOLD: ${SUSPICIOUS_PAIR_THRESHOLD:-0.6}
+      MAX_FILE_BYTES: ${MAX_FILE_BYTES:-500000}
+      LOG_LEVEL: ${LOG_LEVEL:-info}
+    restart: unless-stopped
 
   # ── AI Worker ────────────────────────────────────────────────────────────────
-  # ACTIVATED IN PHASE 4
+  # suspicious-pairs → LLM forensic report per similarity group → reports bucket
   ai-worker:
     build:
-      context: services/ai-worker
-      dockerfile: Dockerfile
+      context: .
+      dockerfile: services/ai-worker/Dockerfile
       target: runtime
     container_name: codeguard-ai-worker
     hostname: ai-worker
     networks: [codeguard-net]
     depends_on:
-      kafka:
-        condition: service_healthy
+      kafka-init:
+        condition: service_completed_successfully
+      minio-init:
+        condition: service_completed_successfully
       redis:
-        condition: service_healthy
-      minio:
         condition: service_healthy
     environment:
       <<: *infra-env
-      LLM_API_KEY: ${LLM_API_KEY}
-      LLM_API_URL: ${LLM_API_URL:-https://api.openai.com/v1/chat/completions}
-      LLM_MODEL: ${LLM_MODEL:-gpt-4o-mini}
+      # Any OpenAI-compatible chat-completions API. LLM_* wins over OPENAI_*.
+      LLM_API_KEY: ${LLM_API_KEY:-}
+      OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+      LLM_API_URL: ${LLM_API_URL:-https://api.openai.com/v1}     # base URL
+      LLM_MODEL: ${LLM_MODEL:-}
+      OPENAI_MODEL: ${OPENAI_MODEL:-}                             # default: gpt-4o-mini
       LLM_MAX_CONCURRENT: ${LLM_MAX_CONCURRENT:-5}
+      LLM_REQUESTS_PER_SECOND: ${LLM_REQUESTS_PER_SECOND:-5}
       LLM_MAX_SOURCE_CHARS: ${LLM_MAX_SOURCE_CHARS:-4000}
+      LLM_TEMPERATURE: ${LLM_TEMPERATURE:-0.2}
+      LLM_MAX_TOKENS: ${LLM_MAX_TOKENS:-1000}
       AI_BATCH_WINDOW_SECONDS: ${AI_BATCH_WINDOW_SECONDS:-2.0}
       AI_MAX_BATCH_SIZE: ${AI_MAX_BATCH_SIZE:-500}
       LOG_LEVEL: ${LOG_LEVEL:-info}
+    restart: unless-stopped
+
+  # ── Web (Next.js) ────────────────────────────────────────────────────────────
+  # http://localhost:3000. The browser calls the gateway directly, so the
+  # NEXT_PUBLIC_* URLs (baked in at build time) must be reachable from the browser.
+  web:
+    build:
+      context: .
+      dockerfile: apps/web/Dockerfile
+      target: runtime
+      args:
+        NEXT_PUBLIC_API_URL: ${NEXT_PUBLIC_API_URL:-http://localhost:4000/graphql}
+        NEXT_PUBLIC_WS_URL: ${NEXT_PUBLIC_WS_URL:-ws://localhost:4000/graphql}
+        NEXT_PUBLIC_UPLOAD_URL: ${NEXT_PUBLIC_UPLOAD_URL:-http://localhost:4000/graphql}
+    container_name: codeguard-web
+    hostname: web
+    networks: [codeguard-net]
+    ports:
+      - "3000:3000"
+    depends_on:
+      api-gateway:
+        condition: service_healthy
+    environment:
+      <<: *infra-env       # MinIO settings for the /api/reports route
     restart: unless-stopped
 
 # ─────────────────────────────────────────────────────────────────────────────

@@ -7,48 +7,43 @@ Usage:
 Phase 2 (--zip):
     Reads a ZIP from MinIO, processes every .cpp/.h file through the
     AST → Winnowing → LSH → Jaccard pipeline, writes results to MinIO
-    and job status to Redis.
+    and job status to Redis, and marks the job COMPLETE (no AI stage).
 
 Phase 3 (--kafka):
-    Consumes JOB_CREATED events from the Kafka 'submissions' topic,
-    runs the full pipeline, produces suspicious pairs to 'suspicious-pairs',
-    produces JOB_COMPLETE to 'results', and routes failures to the DLQ.
+    Consumes JOB_CREATED events from the Kafka 'submissions' topic and runs
+    the same pipeline (handler.run_hash_stage). Flagged pairs are produced to
+    'suspicious-pairs' and the job is left in AI_ANALYSIS for the ai-worker,
+    which sets COMPLETE. Failures are routed to the DLQ.
 
 State transitions published to Redis throughout:
-    PENDING → EXTRACTING → PARSING → HASHING → COMPARING → COMPLETE (or FAILED)
+    PENDING → EXTRACTING → PARSING → HASHING → COMPARING
+            → AI_ANALYSIS (Kafka mode, ≥1 pair) or COMPLETE (or FAILED)
 """
 
 from __future__ import annotations
 
 import argparse
-import asyncio
 import dataclasses
 import json
 import logging
 import os
 import signal
 import sys
-import time
-import traceback
-from datetime import datetime, timezone
 from pathlib import Path
 from types import FrameType
 
 from dotenv import load_dotenv
 
-from comparator import compare_candidates
-from lsh_index import LSHIndex
+# handler also makes shared/schemas.py importable (see _ensure_shared_on_path)
+from handler import WorkerConfig, mark_complete_without_ai, run_hash_stage
 from minio_client import MinIOClient
-from pipeline import process_batch
+from schemas import SuspiciousPairEvent
 from state import JobStateManager, JobStatus
 
-# Load .env from repo root (two levels up from services/hash-worker/)
+# Load .env from repo root (two levels up from services/hash-worker/).
+# In the Docker image there is no .env and this is a no-op.
 _REPO_ROOT = Path(__file__).resolve().parent.parent.parent
 load_dotenv(_REPO_ROOT / ".env")
-
-# Add shared/ to sys.path for schemas import
-sys.path.insert(0, str(_REPO_ROOT / "shared"))
-from schemas import SuspiciousPairEvent, extracted_file_key
 
 logging.basicConfig(
     level=getattr(logging, os.getenv("LOG_LEVEL", "INFO").upper(), logging.INFO),
@@ -108,186 +103,61 @@ def run_pipeline(
     minio: MinIOClient | None = None,
     state: JobStateManager | None = None,
 ) -> list[SuspiciousPairEvent]:
-    """Full pipeline: MinIO ZIP → suspicious pairs list.
+    """Run the hash stage for one ZIP without Kafka (CLI mode).
+
+    Uses the same pipeline as the Kafka handler (:func:`handler.run_hash_stage`)
+    but finishes the job as ``COMPLETE`` itself, since no ai-worker is involved.
 
     State transitions published to Redis throughout:
       PENDING → EXTRACTING → PARSING → HASHING → COMPARING → COMPLETE (or FAILED)
 
-    Returns list of SuspiciousPairEvent dataclasses.
-    Raises PipelineError on unrecoverable failure.
+    Returns the flagged pairs, highest similarity first.
+    Raises PipelineError on any failure (the job is marked FAILED first).
     """
-    t_start = time.perf_counter()
-
     if minio is None:
         minio = _build_minio_client()
     if state is None:
         state = _build_state_manager()
 
+    config = WorkerConfig(
+        bucket=bucket,
+        reports_bucket=os.getenv("MINIO_BUCKET_REPORTS", "codeguard-reports"),
+        threshold=threshold,
+        lsh_threshold=lsh_threshold,
+        lsh_num_perm=lsh_num_perm,
+        max_file_bytes=max_file_bytes,
+    )
+
     logger.info(
         "Pipeline starting | job=%s | bucket=%s | key=%s | threshold=%.2f",
         job_id, bucket, object_key, threshold,
     )
-
-    def _transition(status: JobStatus, progress: int, message: str) -> None:
-        state.update_status(job_id, status, progress, message)
-        logger.info("[%s] %s (%d%%) — %s", job_id[:8], status.value, progress, message)
-
-    # ── PENDING ─────────────────────────────────────────────────────
-    _transition(JobStatus.PENDING, 0, "Job received")
+    state.update_status(job_id, JobStatus.PENDING, 0, "Job received")
 
     try:
-        # ── EXTRACTING ──────────────────────────────────────────────
-        _transition(JobStatus.EXTRACTING, 2, "Downloading ZIP from MinIO...")
-
-        files: dict[str, str] = {}
-        try:
-            for entry in minio.stream_cpp_files(
-                bucket, object_key, max_file_bytes=max_file_bytes,
-            ):
-                files[entry.filename] = entry.source_code
-                logger.debug("  Found: %s (%d bytes)", entry.filename, entry.size_bytes)
-        except Exception as exc:
-            raise PipelineError(f"Failed to read ZIP {bucket}/{object_key}: {exc}") from exc
-
-        if not files:
-            raise PipelineError(
-                f"ZIP contains zero processable C++ files in {bucket}/{object_key}"
-            )
-
-        n = len(files)
-        logger.info("Extracted %d C++ files from ZIP", n)
-
-        # ── PARSING ─────────────────────────────────────────────────
-        _transition(JobStatus.PARSING, 10, f"Parsing {n} C++ files...")
-
-        batch = process_batch(files, max_bytes=max_file_bytes)
-
-        logger.info(
-            "Parsing complete: %d/%d files yielded tokens (%d skipped)",
-            batch.processed, batch.total_files, len(batch.skipped),
+        minio.ensure_bucket(config.reports_bucket)
+        result = run_hash_stage(
+            job_id=job_id, bucket=bucket, zip_key=object_key, threshold=threshold,
+            state=state, minio=minio, config=config,
         )
-
-        if batch.processed < 2:
-            raise PipelineError(
-                f"Need at least 2 parseable files for comparison. "
-                f"Got {batch.processed} parseable, {len(batch.skipped)} skipped."
-            )
-
-        # Log partial parse info
-        for fname, result in batch.parse_results.items():
-            if result.had_errors:
-                logger.info("Partial parse: %s (had ERROR nodes)", fname)
-
-        # ── HASHING ─────────────────────────────────────────────────
-        _transition(
-            JobStatus.HASHING, 40,
-            f"Computing Winnowing fingerprints for {batch.processed} files...",
-        )
-
-        avg_fp = (
-            sum(len(fp) for fp in batch.fingerprints.values()) / len(batch.fingerprints)
-            if batch.fingerprints
-            else 0
-        )
-        logger.info(
-            "Fingerprints computed | files=%d | avg_size=%.1f",
-            len(batch.fingerprints), avg_fp,
-        )
-
-        # ── COMPARING (LSH + Jaccard) ──────────────────────────────
-        total_possible = batch.processed * (batch.processed - 1) // 2
-
-        _transition(
-            JobStatus.COMPARING, 55,
-            f"Building LSH index for {batch.processed} files "
-            f"({total_possible:,} possible pairs)...",
-        )
-
-        lsh = LSHIndex(threshold=lsh_threshold, num_perm=lsh_num_perm)
-        candidates = lsh.get_all_candidates(batch.fingerprints)
-
-        logger.info(
-            "LSH pre-filter: %d/%d pairs are candidates (%.1f%% reduction)",
-            len(candidates), total_possible,
-            (1 - len(candidates) / max(total_possible, 1)) * 100,
-        )
-
-        _transition(
-            JobStatus.COMPARING, 65,
-            f"Running Jaccard similarity on {len(candidates)} candidate pairs...",
-        )
-
-        suspicious_pairs_raw = compare_candidates(
-            candidates, batch.fingerprints, threshold=threshold,
-        )
-
-        # Convert to SuspiciousPairEvent schema
-        suspicious_pairs: list[SuspiciousPairEvent] = []
-        for pair in suspicious_pairs_raw:
-            event = SuspiciousPairEvent.create(
-                job_id=job_id,
-                file_a=pair.file_a,
-                file_b=pair.file_b,
-                score=pair.similarity,
-                fp_size_a=len(batch.fingerprints.get(pair.file_a, set())),
-                fp_size_b=len(batch.fingerprints.get(pair.file_b, set())),
-            )
-            suspicious_pairs.append(event)
-            logger.info(
-                "🚨 SUSPICIOUS  %s ↔ %s  score=%.4f",
-                pair.file_a, pair.file_b, pair.similarity,
-            )
-
-        logger.info("Found %d suspicious pairs", len(suspicious_pairs))
-
-        # ── Build result JSON ───────────────────────────────────────
-        elapsed = time.perf_counter() - t_start
-
-        result: dict[str, object] = {
-            "jobId": job_id,
-            "totalFiles": batch.processed,
-            "skipped": batch.skipped,
-            "suspiciousPairs": [dataclasses.asdict(p) for p in suspicious_pairs],
-            "lshCandidates": len(candidates),
-            "totalPossiblePairs": total_possible,
-            "elapsedSeconds": round(elapsed, 3),
-            "completedAt": datetime.now(timezone.utc).isoformat(),
-        }
-
-        # Upload result JSON to MinIO
-        result_key = f"results/{job_id}.json"
-        minio.put_json(bucket=bucket, object_key=result_key, data=result)
-        logger.info("Result uploaded to %s/%s", bucket, result_key)
-
-        # Store pair IDs in Redis for AI worker
-        if suspicious_pairs:
-            state.set_job_pairs(job_id, [p.pairId for p in suspicious_pairs])
-
-        # ── COMPLETE ────────────────────────────────────────────────
-        _transition(
-            JobStatus.COMPLETE, 100,
-            f"Complete | {batch.processed} files | "
-            f"{len(suspicious_pairs)} suspicious pairs | "
-            f"{elapsed:.2f}s",
-        )
-
-        logger.info(
-            "Pipeline complete | job=%s | files=%d | pairs=%d | elapsed=%.3fs",
-            job_id, batch.processed, len(suspicious_pairs), elapsed,
-        )
-
-        return suspicious_pairs
-
-    except PipelineError as e:
+    except ValueError as e:
+        # Unusable input — run_hash_stage already marked the job FAILED.
         logger.error("Pipeline failed | job=%s | %s", job_id, e)
-        _transition(JobStatus.FAILED, 0, f"Pipeline error: {e}")
-        raise
-
+        raise PipelineError(str(e)) from e
     except Exception as e:
-        tb = traceback.format_exc()
-        logger.exception("Unexpected pipeline error | job=%s", job_id)
-        _transition(JobStatus.FAILED, 0, f"Unexpected error: {type(e).__name__}: {e}")
-        raise
+        logger.exception("Pipeline error | job=%s", job_id)
+        state.update_status(
+            job_id, JobStatus.FAILED, 0, f"Pipeline error: {type(e).__name__}: {e}",
+        )
+        raise PipelineError(f"{type(e).__name__}: {e}") from e
+
+    mark_complete_without_ai(state, result)
+    for pair in result.pairs:
+        logger.info(
+            "SUSPICIOUS  %s <-> %s  score=%.4f",
+            pair.fileAName, pair.fileBName, pair.similarityScore,
+        )
+    return result.pairs
 
 
 # ── Kafka mode (Phase 3) ─────────────────────────────────────────────────────
@@ -313,7 +183,7 @@ def run_kafka_worker() -> int:
     5. Instantiate HashWorkerKafkaClient
     6. Start consuming
     """
-    from handler import WorkerConfig, handle_job_created
+    from handler import handle_job_created
     from kafka_client import HashWorkerKafkaClient, KafkaConfig
 
     # Register SIGTERM handler
@@ -343,6 +213,7 @@ def run_kafka_worker() -> int:
     if not state_mgr.health_check():
         logger.error("Redis is unreachable — aborting Kafka mode")
         return 1
+    minio_client.ensure_bucket(worker_config.reports_bucket)
 
     # Build Kafka client (also validates broker connectivity)
     try:

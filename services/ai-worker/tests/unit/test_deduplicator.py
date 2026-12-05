@@ -186,34 +186,57 @@ class TestDeduplicatePairs:
 # ── TestBuildSyntheticReport ──────────────────────────────────────────────────
 
 class TestBuildSyntheticReport:
+    """Non-representative pairs inherit the representative's verdict, in the
+    same report schema the UI renders, clearly marked as inherited."""
 
-    def test_synthetic_report_has_correct_structure(self):
+    REP_REPORT = {
+        "pairId":                 "p-rep",
+        "fileAName":              "alice.cpp",
+        "fileBName":              "bob.cpp",
+        "similarityScore":        0.93,
+        "verdict":                "LIKELY_PLAGIARISM",
+        "confidence":             0.9,
+        "obfuscation_techniques": ["variable renaming"],
+        "evidence_summary":       "Both use the same nested loop in solve().",
+        "is_fallback":            False,
+        "model":                  "gpt-test",
+    }
+
+    def test_inherits_representative_verdict(self):
         pair   = make_pair("p-non-rep", "frank.cpp", "grace.cpp", 0.80)
-        report = build_synthetic_report(pair, "reports/job-1/p-rep.json")
+        report = build_synthetic_report(pair, self.REP_REPORT, group_size=4)
 
-        assert report["pairId"]                  == "p-non-rep"
-        assert report["similarityScore"]         == 0.80
-        assert report["verdict"]                 == "SEE_REPRESENTATIVE"
-        assert report["isRepresentative"]        is False
-        assert report["representativeReportKey"] == "reports/job-1/p-rep.json"
-        assert "cheating ring" in report["analystNotes"].lower()
-        assert report["obfuscationTechniques"]   == []
-        assert report["evidence"]                == []
+        assert report["pairId"]                 == "p-non-rep"
+        assert report["fileAName"]              == "frank.cpp"
+        assert report["similarityScore"]        == 0.80
+        assert report["verdict"]                == "LIKELY_PLAGIARISM"
+        assert report["confidence"]             == 0.9
+        assert report["obfuscation_techniques"] == ["variable renaming"]
+        assert report["model"]                  == "gpt-test"
+        assert report["is_fallback"]            is False
 
-    def test_synthetic_report_has_schema_version(self):
+    def test_marked_as_inherited_from_representative(self):
+        pair   = make_pair("p-non-rep", "frank.cpp", "grace.cpp", 0.80)
+        report = build_synthetic_report(pair, self.REP_REPORT, group_size=4)
+
+        assert report["isRepresentative"]     is False
+        assert report["representativePairId"] == "p-rep"
+        assert report["groupSize"]            == 4
+        assert report["raw_llm_response"]     == ""
+        summary = report["evidence_summary"]
+        assert "group of 4" in summary
+        assert "alice.cpp" in summary and "bob.cpp" in summary
+        assert "same nested loop" in summary   # representative evidence is included
+
+    def test_inherits_fallback_flag(self):
+        pair = make_pair("p1", "a.cpp", "b.cpp", 0.7)
+        rep  = {**self.REP_REPORT, "verdict": "INCONCLUSIVE", "confidence": 0.0, "is_fallback": True}
+        report = build_synthetic_report(pair, rep, group_size=3)
+        assert report["verdict"] == "INCONCLUSIVE"
+        assert report["is_fallback"] is True
+
+    def test_synthetic_report_has_schema_version_and_timestamp(self):
         pair   = make_pair("p1", "a.cpp", "b.cpp", 0.7)
-        report = build_synthetic_report(pair, "reports/job/rep.json")
+        report = build_synthetic_report(pair, self.REP_REPORT, group_size=3)
         assert report["schemaVersion"] == 1
-
-    def test_synthetic_report_has_generated_at(self):
-        pair   = make_pair("p1", "a.cpp", "b.cpp", 0.7)
-        report = build_synthetic_report(pair, "reports/job/rep.json")
-        assert "generatedAt" in report
         assert "T" in report["generatedAt"]   # ISO 8601 timestamp
-
-    def test_synthetic_report_zero_confidence(self):
-        """Synthetic reports must have 0 confidence (no LLM call was made)."""
-        pair   = make_pair("p1", "a.cpp", "b.cpp", 0.7)
-        report = build_synthetic_report(pair, "rep.json")
-        assert report["confidence"] == 0.0
-        assert report["rawLlmResponse"] == ""

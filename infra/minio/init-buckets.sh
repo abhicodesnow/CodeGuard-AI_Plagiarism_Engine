@@ -30,7 +30,7 @@ create_bucket() {
   echo ""
   echo "→ Creating bucket: ${ALIAS}/${BUCKET}"
 
-  if mc ls "${ALIAS}/${BUCKET}" &>/dev/null; then
+  if mc ls "${ALIAS}/${BUCKET}" >/dev/null 2>&1; then
     echo "  ⊙ Already exists — skipping"
   else
     mc mb "${ALIAS}/${BUCKET}"

@@ -1,13 +1,15 @@
 "use client";
 
-import React, { useState, useEffect } from "react";
+import React, { useState, useEffect, useMemo } from "react";
 import Link from "next/link";
 import { gql } from "@apollo/client";
 import { useQuery } from "@apollo/client/react";
 import ForensicGraph from "../../../components/ForensicGraph";
 import ReportModal from "../../../components/ReportModal";
-import { SuspiciousPair } from "@codeguard/types";
+import type { SuspiciousPair } from "@codeguard/types";
 
+// Keep jobStatus first: the gateway reads it from Redis before the pairs, so a
+// COMPLETE status guarantees every verdict in the same response is present.
 const GET_JOB_DASHBOARD = gql`
   query GetJobDashboard($jobId: ID!) {
     jobStatus(jobId: $jobId) {
@@ -15,13 +17,22 @@ const GET_JOB_DASHBOARD = gql`
       status
       progress
       message
+      label
+      createdAt
+      updatedAt
+      totalFiles
+      skippedFiles
+      candidatePairs
       suspiciousPairCount
+      pairsAnalyzed
     }
     suspiciousPairs(jobId: $jobId) {
       pairId
       fileA: fileAName
       fileB: fileBName
       similarity: similarityScore
+      verdict
+      confidence
     }
   }
 `;
@@ -31,7 +42,21 @@ interface JobStatusData {
   status: string;
   progress: number;
   message: string;
-  suspiciousPairCount?: number;
+  label?: string | null;
+  createdAt?: string | null;
+  updatedAt?: string | null;
+  totalFiles?: number | null;
+  skippedFiles?: number | null;
+  candidatePairs?: number | null;
+  suspiciousPairCount?: number | null;
+  pairsAnalyzed?: number | null;
+}
+
+function elapsed(job: JobStatusData | null | undefined): string | null {
+  if (!job?.createdAt || !job.updatedAt) return null;
+  const ms = Date.parse(job.updatedAt) - Date.parse(job.createdAt);
+  if (!Number.isFinite(ms) || ms < 0) return null;
+  return ms < 60_000 ? `${(ms / 1000).toFixed(1)}s` : `${Math.round(ms / 1000)}s`;
 }
 
 export default function JobPage({ params }: { params: { jobId: string } }) {
@@ -49,14 +74,27 @@ export default function JobPage({ params }: { params: { jobId: string } }) {
   });
 
   const job = data?.jobStatus;
-  const pairs = (data?.suspiciousPairs ?? []).map((p) => ({
-    ...p,
-    fileA: p.fileA ?? "Unknown_A",
-    fileB: p.fileB ?? "Unknown_B",
-    similarity: typeof p.similarity === "number" ? p.similarity : 0,
-  }));
+  const rawPairs = data?.suspiciousPairs;
+  // Stable identity between polls when nothing changed (Apollo keeps unchanged results)
+  const pairs = useMemo(
+    () =>
+      (rawPairs ?? []).map((p) => ({
+        ...p,
+        fileA: p.fileA ?? "Unknown_A",
+        fileB: p.fileB ?? "Unknown_B",
+        similarity: typeof p.similarity === "number" ? p.similarity : 0,
+      })),
+    [rawPairs],
+  );
 
   const isTerminal = job?.status === "COMPLETE" || job?.status === "FAILED";
+  const took = isTerminal ? elapsed(job) : null;
+  const stats: string[] = [];
+  if (job?.totalFiles != null) stats.push(`${job.totalFiles} files parsed`);
+  if (job?.skippedFiles) stats.push(`${job.skippedFiles} skipped`);
+  if (job?.candidatePairs != null) stats.push(`${job.candidatePairs} LSH candidates`);
+  if (job?.suspiciousPairCount) stats.push(`${job.pairsAnalyzed ?? 0}/${job.suspiciousPairCount} pairs analysed by AI`);
+  if (took) stats.push(`took ${took}`);
 
   useEffect(() => {
     if (isTerminal) {
@@ -80,6 +118,11 @@ export default function JobPage({ params }: { params: { jobId: string } }) {
             <span className="text-xs font-mono text-emerald-400 uppercase tracking-wider">
               Job {jobId.slice(0, 8)}...
             </span>
+            {job?.label && (
+              <span className="text-xs font-mono text-zinc-300 truncate max-w-[16rem]" title={job.label}>
+                {job.label}
+              </span>
+            )}
             {job?.status && (
               <span
                 className={`px-2.5 py-0.5 rounded-full text-xs font-mono font-semibold ${
@@ -94,11 +137,21 @@ export default function JobPage({ params }: { params: { jobId: string } }) {
               </span>
             )}
           </div>
-          <p className="text-sm text-zinc-400">
+          <p className={`text-sm ${job?.status === "FAILED" || error ? "text-red-400" : "text-zinc-400"}`}>
             {error
               ? `GraphQL Error: ${error.message}`
-              : job?.message || (loading ? "Connecting to telemetry stream..." : "Waiting for worker status...")}
+              : job?.message ||
+                (loading
+                  ? "Connecting to telemetry stream..."
+                  : data && !job
+                  ? "Job not found (it may have expired)."
+                  : "Waiting for worker status...")}
           </p>
+          {stats.length > 0 && (
+            <p className="text-xs font-mono text-zinc-500" data-testid="job-stats">
+              {stats.join(" · ")}
+            </p>
+          )}
         </div>
 
         {/* Progress Bar & Pair Count */}

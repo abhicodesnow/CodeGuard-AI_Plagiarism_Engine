@@ -1,5 +1,5 @@
 import { render, screen, fireEvent, waitFor } from '@testing-library/react';
-import ReportModal from '../ReportModal';
+import ReportModal, { REPORT_NOT_READY } from '../ReportModal';
 import { expect, test, vi, beforeEach } from 'vitest';
 
 const mockPair = {
@@ -63,7 +63,9 @@ test('test_shows_fallback_warning', async () => {
   render(<ReportModal pair={mockPair} jobId="job-1" onClose={() => {}} />);
   
   await waitFor(() => {
-    expect(screen.getByText('Fallback report — LLM was unreachable')).toBeInTheDocument();
+    expect(
+      screen.getByText('Fallback report — no AI verdict was produced (the reason is in the analysis above)'),
+    ).toBeInTheDocument();
   });
 });
 
@@ -99,4 +101,56 @@ test('test_retry_button_on_error', async () => {
   });
   
   expect(global.fetch).toHaveBeenCalledTimes(2);
+});
+
+test('test_404_shows_report_not_ready', async () => {
+  (global.fetch as any).mockResolvedValue({ ok: false, status: 404, json: async () => ({}) });
+
+  render(<ReportModal pair={mockPair} jobId="job-1" onClose={() => {}} />);
+
+  await waitFor(() => {
+    expect(screen.getByText(REPORT_NOT_READY)).toBeInTheDocument();
+  });
+  expect(screen.getByText('Retry')).toBeInTheDocument();
+});
+
+test('test_inherited_verdict_banner', async () => {
+  (global.fetch as any).mockResolvedValue({
+    ok: true,
+    json: async () => ({
+      ...mockReport, isRepresentative: false, representativePairId: 'rep123', groupSize: 3,
+    }),
+  });
+
+  render(<ReportModal pair={mockPair} jobId="job-1" onClose={() => {}} />);
+
+  const banner = await screen.findByTestId('inherited-verdict');
+  expect(banner.textContent).toContain('group of 3');
+  expect(banner.textContent).toContain('rep123');
+});
+
+test('test_no_banner_for_representative_report', async () => {
+  (global.fetch as any).mockResolvedValue({
+    ok: true,
+    json: async () => ({ ...mockReport, isRepresentative: true, model: 'gpt-4o-mini' }),
+  });
+
+  render(<ReportModal pair={mockPair} jobId="job-1" onClose={() => {}} />);
+
+  await screen.findByText('Likely Plagiarism');
+  expect(screen.queryByTestId('inherited-verdict')).toBeNull();
+  expect(screen.getByText(/gpt-4o-mini/)).toBeInTheDocument();
+});
+
+test('test_unknown_verdict_is_shown_neutrally', async () => {
+  (global.fetch as any).mockResolvedValue({
+    ok: true,
+    json: async () => ({ ...mockReport, verdict: 'UNKNOWN' }),
+  });
+
+  render(<ReportModal pair={mockPair} jobId="job-1" onClose={() => {}} />);
+
+  await waitFor(() => {
+    expect(screen.getByText('unknown')).toBeInTheDocument();
+  });
 });

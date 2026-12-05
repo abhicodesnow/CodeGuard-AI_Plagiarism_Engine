@@ -202,37 +202,55 @@ def deduplicate_pairs(
 
 def build_synthetic_report(
     pair_payload: dict[str, Any],
-    representative_report_key: str,
+    representative_report: dict[str, Any],
+    group_size: int,
 ) -> dict[str, Any]:
     """
-    Build a ForensicReport dict for a non-representative pair.
+    Build the report for a non-representative pair of a similarity group.
 
-    Instead of calling the LLM, we reference the representative pair's report.
-    The frontend can follow the reference to show the same forensic details.
+    No LLM call is made for it: the pair inherits the verdict of the group's
+    representative (the most similar pair in the group, which was analysed),
+    and says so in ``evidence_summary``. ``isRepresentative`` is False so the
+    UI can label the verdict as inherited.
 
     Args:
-        pair_payload:              The SuspiciousPairEvent for the non-representative pair.
-        representative_report_key: MinIO key of the representative's report.
+        pair_payload:          SuspiciousPairEvent dict for this pair.
+        representative_report: The stored report dict of the representative pair.
+        group_size:            Number of files in the group (connected component).
 
     Returns:
-        A dict matching the ForensicReport JSON schema, with a reference to the
-        representative report and a note explaining the deduplication.
+        A dict in the same report schema the ai-worker stores for analysed pairs
+        (see ForensicReport in shared/types/index.ts), minus the source code
+        fields, which the caller adds.
     """
+    rep_score = float(representative_report.get("similarityScore", 0.0))
+    rep_summary = str(representative_report.get("evidence_summary", "")).strip()
+    summary = (
+        f"This pair is part of a group of {group_size} mutually similar files. "
+        f"Only the most similar pair in the group "
+        f"({representative_report.get('fileAName')} \u2194 "
+        f"{representative_report.get('fileBName')}, {rep_score:.0%} similar) was sent "
+        f"to the AI analyst; its verdict is shown here."
+    )
+    if rep_summary:
+        summary += f" Representative analysis: {rep_summary}"
+
     return {
-        "pairId":                   pair_payload["pairId"],
-        "similarityScore":          float(pair_payload["similarityScore"]),
-        "obfuscationTechniques":    [],
-        "evidence":                 [],
-        "verdict":                  "SEE_REPRESENTATIVE",   # Special verdict for UI
-        "confidence":               0.0,
-        "analystNotes": (
-            "This pair is part of a detected cheating ring. "
-            "Forensic analysis was performed on the highest-similarity representative pair. "
-            "See the representative report for obfuscation technique details."
-        ),
-        "rawLlmResponse":           "",
-        "isRepresentative":         False,
-        "representativeReportKey":  representative_report_key,
-        "schemaVersion":            1,
-        "generatedAt":              time.strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "schemaVersion":          1,
+        "pairId":                 pair_payload["pairId"],
+        "jobId":                  pair_payload.get("jobId"),
+        "fileAName":              pair_payload.get("fileAName"),
+        "fileBName":              pair_payload.get("fileBName"),
+        "similarityScore":        float(pair_payload["similarityScore"]),
+        "verdict":                representative_report.get("verdict", "INCONCLUSIVE"),
+        "confidence":             float(representative_report.get("confidence", 0.0)),
+        "obfuscation_techniques": list(representative_report.get("obfuscation_techniques") or []),
+        "evidence_summary":       summary,
+        "is_fallback":            bool(representative_report.get("is_fallback", False)),
+        "raw_llm_response":       "",
+        "isRepresentative":       False,
+        "representativePairId":   representative_report.get("pairId"),
+        "groupSize":              group_size,
+        "model":                  representative_report.get("model"),
+        "generatedAt":            time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
     }

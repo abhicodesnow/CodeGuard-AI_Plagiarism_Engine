@@ -1,5 +1,4 @@
 import type { Metadata } from "next";
-// @ts-expect-error CSS is handled by Next.js at build time.
 import "./globals.css";
 import ApolloWrapper from "../components/ApolloWrapper";
 

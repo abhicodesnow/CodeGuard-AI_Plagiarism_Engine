@@ -33,6 +33,11 @@ export async function startRedisSubscriber(): Promise<void> {
       return;
     }
 
+    // Pair-level events share the channel (the ai-worker publishes
+    // eventSubtype REPORT_READY with progress -1 per stored report). They are
+    // not job status updates, so don't forward them as one.
+    if (payload['eventSubtype']) return;
+
     const pubsub = getPubSub();
     pubsub.publish(JOB_STATUS_UPDATED, {
       jobStatusUpdated: {

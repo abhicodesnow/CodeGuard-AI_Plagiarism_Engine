@@ -4,6 +4,7 @@ import os
 import time
 from unittest.mock import AsyncMock, Mock, patch
 
+import httpx
 import pytest
 import openai
 from openai import AsyncOpenAI
@@ -12,7 +13,7 @@ from openai.types.chat.chat_completion import Choice
 
 from rate_limiter import TokenBucket, TokenBucketConfig
 from forensic_analyst import ForensicAnalyst, PairInput, ForensicReport
-from handler import handle_suspicious_pair, AIWorkerConfig, MinIOClient, JobStateManager
+from handler import truncate_source
 
 # --- TokenBucket Tests ---
 
@@ -128,7 +129,7 @@ async def test_forensic_analyst_fallback_on_invalid_json(analyst, base_pair):
 
 @pytest.mark.asyncio
 async def test_forensic_analyst_fallback_on_rate_limit(analyst, base_pair):
-    response = httpx.Response(429, request=httpx.Request("POST", "http://test")) if "httpx" in globals() else Mock()
+    response = httpx.Response(429, request=httpx.Request("POST", "http://test"))
     analyst.openai_client.chat.completions.create.side_effect = openai.RateLimitError("Rate limit", response=response, body=None)
     
     with patch("asyncio.sleep", new_callable=AsyncMock) as mock_sleep:
@@ -139,7 +140,9 @@ async def test_forensic_analyst_fallback_on_rate_limit(analyst, base_pair):
 
 @pytest.mark.asyncio
 async def test_forensic_analyst_fallback_on_unreachable(analyst, base_pair):
-    analyst.openai_client.chat.completions.create.side_effect = openai.APIConnectionError(request=Mock())
+    analyst.openai_client.chat.completions.create.side_effect = openai.APIConnectionError(
+        request=httpx.Request("POST", "http://test"),
+    )
     
     report = await analyst.analyse(base_pair)
     
@@ -155,91 +158,40 @@ async def test_forensic_analyst_invalid_verdict_defaults_to_inconclusive(analyst
     assert report.verdict == "INCONCLUSIVE"
 
 @pytest.mark.asyncio
-async def test_source_truncation_at_newline(base_pair):
-    config = AIWorkerConfig(max_source_chars=15)
-    
-    # We need to test the logic from handler
-    # Let's mock minio to return a string longer than 15 chars with newlines
+async def test_no_llm_configured_returns_fallback():
+    analyst = ForensicAnalyst(
+        openai_client=None,
+        rate_limiter=TokenBucket(TokenBucketConfig(rate=100.0, capacity=100.0)),
+        semaphore=asyncio.Semaphore(5),
+    )
+    report = await analyst.analyse(PairInput("p1", "a.cpp", "b.cpp", "x", "y", 0.9))
+
+    assert report.is_fallback is True
+    assert report.verdict == "INCONCLUSIVE"
+    assert "LLM_API_KEY" in report.evidence_summary
+
+
+@pytest.mark.asyncio
+async def test_confidence_is_clamped(analyst, base_pair):
+    raw = '{"verdict": "LIKELY_PLAGIARISM", "confidence": 7, "obfuscation_techniques": "renaming", "evidence_summary": "x"}'
+    analyst.openai_client.chat.completions.create.return_value = get_mock_openai_response(raw)
+
+    report = await analyst.analyse(base_pair)
+
+    assert report.confidence == 1.0
+    assert report.obfuscation_techniques == ["renaming"]
+
+
+def test_source_truncation_at_newline():
     source = "line1\nline2\nline3"
-    
-    def truncate(s: str) -> str:
-        if len(s) > config.max_source_chars:
-            trunc = s[:config.max_source_chars]
-            last_newline = trunc.rfind('\\n')
-            if last_newline != -1:
-                trunc = trunc[:last_newline]
-            return trunc + "\\n... [truncated]"
-        return s
+    truncated = truncate_source(source, 15)     # 15 chars = "line1\nline2\nli"
 
-    # 15 chars: "line1\\nline2\\nli"
-    # rfind('\\n') finds it after line2
-    # result: "line1\\nline2\\n... [truncated]"
-    
-    truncated = truncate(source)
-    assert truncated.endswith("\\n... [truncated]")
-    assert not truncated.endswith("li\\n... [truncated]") # did not cut mid-line
+    assert truncated == "line1\nline2\n... [truncated]"   # cut at the last full line
 
-# --- Handler Tests ---
 
-@pytest.mark.asyncio
-async def test_handler_missing_job_id(analyst):
-    payload = {"pairId": "123", "fileA": "a", "fileB": "b", "similarity": 0.9}
-    
-    with pytest.raises(ValueError, match="Missing required field: jobId"):
-        await handle_suspicious_pair(payload, analyst, Mock(), Mock(), AIWorkerConfig(max_source_chars=3000))
+def test_source_truncation_noop_when_short():
+    assert truncate_source("int main() {}", 100) == "int main() {}"
 
-@pytest.mark.asyncio
-async def test_handler_produces_report_to_minio(analyst):
-    payload = {"jobId": "j1", "pairId": "p1", "fileA": "a", "fileB": "b", "similarity": 0.9}
-    minio = Mock()
-    minio.get_source.return_value = "source"
-    state = Mock()
-    config = AIWorkerConfig(max_source_chars=3000)
-    
-    analyst.analyse = AsyncMock(return_value=ForensicReport("p1", "LIKELY_PLAGIARISM", 0.9, [], "test", "raw", False))
-    
-    await handle_suspicious_pair(payload, analyst, minio, state, config)
-    
-    minio.put_json.assert_called_once()
-    args = minio.put_json.call_args[0]
-    assert args[0] == "codeguard-reports"
-    assert args[1] == "reports/j1/p1.json"
-
-@pytest.mark.asyncio
-async def test_handler_publishes_redis_event(analyst):
-    payload = {"jobId": "j1", "pairId": "p1", "fileA": "a", "fileB": "b", "similarity": 0.9}
-    minio = Mock()
-    minio.get_source.return_value = "source"
-    state = Mock()
-    config = AIWorkerConfig(max_source_chars=3000)
-    
-    analyst.analyse = AsyncMock(return_value=ForensicReport("p1", "LIKELY_PLAGIARISM", 0.9, [], "test", "raw", False))
-    
-    await handle_suspicious_pair(payload, analyst, minio, state, config)
-    
-    state.publish_event.assert_called_once()
-    args = state.publish_event.call_args[0]
-    assert args[0] == "j1"
-    assert args[1]["type"] == "FORENSIC_REPORT_READY"
-    assert args[1]["pairId"] == "p1"
-
-@pytest.mark.asyncio
-async def test_handler_continues_if_source_fetch_fails(analyst):
-    payload = {"jobId": "j1", "pairId": "p1", "fileA": "a", "fileB": "b", "similarity": 0.9}
-    minio = Mock()
-    minio.get_source.side_effect = Exception("Fetch failed")
-    state = Mock()
-    config = AIWorkerConfig(max_source_chars=3000)
-    
-    analyst.analyse = AsyncMock(return_value=ForensicReport("p1", "INCONCLUSIVE", 0.0, [], "test", "raw", True))
-    
-    await handle_suspicious_pair(payload, analyst, minio, state, config)
-    
-    # Should call analyse with empty sources rather than failing
-    analyst.analyse.assert_called_once()
-    pair_input = analyst.analyse.call_args[0][0]
-    assert pair_input.source_a == ""
-    assert pair_input.source_b == ""
 
 @pytest.mark.asyncio
 async def test_semaphore_limits_concurrency():

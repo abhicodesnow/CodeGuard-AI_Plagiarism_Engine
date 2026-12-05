@@ -1,5 +1,9 @@
 # services/ai-worker/Dockerfile
 #
+# Build from the REPO ROOT so the shared service contract can be copied in:
+#   docker build -f services/ai-worker/Dockerfile .
+# (docker-compose.yml does this.)
+#
 # The ai-worker is predominantly I/O bound — waiting on:
 #   1. Kafka poll (fast, milliseconds)
 #   2. MinIO GET for source code (fast, <1s)
@@ -20,7 +24,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     librdkafka-dev \
     && rm -rf /var/lib/apt/lists/*
 
-COPY requirements.txt ./
+COPY services/ai-worker/requirements.txt ./
 RUN pip install --no-cache-dir --prefix=/install -r requirements.txt
 
 # ── Stage 2: Runtime ──────────────────────────────────────────────────────────
@@ -34,18 +38,16 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && rm -rf /var/lib/apt/lists/*
 
 COPY --from=builder /install /usr/local
-COPY *.py ./
+COPY services/ai-worker/*.py ./
+COPY shared/schemas.py ./
 
 RUN useradd -m -u 1000 worker
 USER worker
 
-# Health check: verify all imports work AND LLM_API_KEY is configured.
-# Fast-fail if the key is missing — better than silently processing with no LLM.
+# Health check: verify the worker's imports resolve. A missing LLM key is not
+# fatal — the worker logs a warning and stores INCONCLUSIVE fallback reports.
 HEALTHCHECK --interval=30s --timeout=10s --start-period=20s --retries=3 \
-    CMD python -c "\
-import confluent_kafka, httpx, minio, redis, networkx; \
-import os; \
-assert os.environ.get('LLM_API_KEY'), 'LLM_API_KEY not set — AI worker cannot function'; \
-print('ok')" || exit 1
+    CMD python -c "import confluent_kafka, openai, minio, redis, networkx, schemas; print('ok')" || exit 1
 
-CMD ["python", "main.py"]
+# Kafka consumer mode (consumes 'suspicious-pairs')
+CMD ["python", "main.py", "--kafka"]

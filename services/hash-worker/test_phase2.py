@@ -409,11 +409,11 @@ class TestFullPipelineOnRealZip:
         zip_bytes = _make_zip(cpp_files)
         minio_client = Minio(
             "localhost:9000",
-            access_key="nexus",
-            secret_key="nexus-secret-change-in-prod",
+            access_key="codeguard",
+            secret_key="codeguard-secret-change-in-prod",
             secure=False,
         )
-        bucket = "nexus-submissions"
+        bucket = "codeguard-submissions"
         if not minio_client.bucket_exists(bucket):
             minio_client.make_bucket(bucket)
 
@@ -442,8 +442,8 @@ class TestFullPipelineOnRealZip:
                 env={
                     **dict(__import__("os").environ),
                     "MINIO_ENDPOINT": "localhost:9000",
-                    "MINIO_ACCESS_KEY": "nexus",
-                    "MINIO_SECRET_KEY": "nexus-secret-change-in-prod",
+                    "MINIO_ACCESS_KEY": "codeguard",
+                    "MINIO_SECRET_KEY": "codeguard-secret-change-in-prod",
                     "REDIS_HOST": "localhost",
                     "REDIS_PORT": "6379",
                 },

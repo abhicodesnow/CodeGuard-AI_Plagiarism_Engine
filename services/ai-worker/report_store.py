@@ -14,8 +14,11 @@ Design decisions:
 - MinIO write is the source of truth — S3Error propagates to caller for retry.
 - Redis writes are best-effort — RedisError is caught and logged (non-fatal).
   The API gateway falls back to polling MinIO directly if Redis is stale.
-- Source code lives in codeguard-submissions at extracted/{jobId}/{filename}.
-  Reports live in codeguard-reports at reports/{jobId}/{pairId}.json.
+  The exception is :func:`mark_pairs_done`: job completion depends on it, so
+  its errors propagate and the batch is retried.
+- Source code lives in codeguard-reports at extracted/{jobId}/{filename}
+  (uploaded by the hash-worker). Reports live in codeguard-reports at
+  reports/{jobId}/{pairId}.json.
 """
 
 from __future__ import annotations
@@ -43,6 +46,53 @@ BUCKET_SUBMISSIONS = os.environ.get("MINIO_BUCKET_SUBMISSIONS", "codeguard-submi
 
 # Redis TTL for report reference keys (7 days)
 REPORT_TTL = 86_400 * 7
+
+# TTL of the job status hash (same as hash-worker state.py / api-gateway)
+JOB_STATUS_TTL = 86_400
+
+# Progress at which AI analysis starts (mirrors schemas.AI_PROGRESS_START)
+AI_PROGRESS_START = 70
+
+# Atomically: record finished pairs, recompute AI progress, and move the job to
+# COMPLETE once every pair has a report. Doing this in one script means two
+# workers finishing at the same time can never write progress "backwards"
+# over COMPLETE, and redelivered pairs are not double-counted (it is a set).
+# Only touches the status while the job is in AI_ANALYSIS.
+#   KEYS: [1] job:{id}:status  [2] job:{id}:ai_done
+#   ARGV: [1] jobId [2] now [3] ttl [4] progress start [5] events channel [6..] pairIds
+_MARK_DONE_LUA = """
+for i = 6, #ARGV do
+  redis.call('SADD', KEYS[2], ARGV[i])
+end
+redis.call('EXPIRE', KEYS[2], tonumber(ARGV[3]))
+local done = redis.call('SCARD', KEYS[2])
+local status = redis.call('HGET', KEYS[1], 'status')
+local total = tonumber(redis.call('HGET', KEYS[1], 'pairs_total') or '0') or 0
+if status ~= 'AI_ANALYSIS' then
+  return {status or '', done, total}
+end
+local new_status = 'AI_ANALYSIS'
+local progress
+local message
+if total > 0 and done >= total then
+  new_status = 'COMPLETE'
+  progress = 100
+  message = 'Complete: ' .. total .. ' suspicious pairs analysed'
+else
+  local start = tonumber(ARGV[4])
+  progress = start + math.floor((99 - start) * done / math.max(total, 1))
+  message = 'AI analysis: ' .. done .. '/' .. total .. ' pairs analysed'
+end
+redis.call('HSET', KEYS[1], 'status', new_status, 'progress', tostring(progress),
+           'message', message, 'updated_at', ARGV[2], 'pairs_done', tostring(done))
+redis.call('EXPIRE', KEYS[1], tonumber(ARGV[3]))
+redis.call('PUBLISH', ARGV[5], cjson.encode({
+  jobId = ARGV[1], status = new_status, progress = progress,
+  message = message, timestamp = ARGV[2]
+}))
+return {new_status, done, total}
+"""
+_mark_done_script: Any = None
 
 
 def get_minio() -> Minio:
@@ -150,12 +200,12 @@ def fetch_source_from_minio(object_key: str, bucket: str | None = None) -> str:
     """
     Fetch raw C++ source code from MinIO.
 
-    The hash worker extracted source files to: extracted/{jobId}/{filename}
-    in the codeguard-submissions bucket.
+    The hash worker uploads the source of every flagged file to
+    extracted/{jobId}/{filename} in the codeguard-reports bucket.
 
     Args:
         object_key: MinIO object key (e.g. "extracted/job-001/alice.cpp").
-        bucket:     Optional bucket override. Defaults to codeguard-submissions.
+        bucket:     Optional bucket override. Defaults to codeguard-reports.
 
     Returns:
         Decoded source string (UTF-8 with latin-1 fallback).
@@ -163,7 +213,7 @@ def fetch_source_from_minio(object_key: str, bucket: str | None = None) -> str:
     Raises:
         S3Error: If the object doesn't exist or MinIO is unreachable.
     """
-    target_bucket = bucket or BUCKET_SUBMISSIONS
+    target_bucket = bucket or BUCKET_REPORTS
     minio    = get_minio()
     response = minio.get_object(target_bucket, object_key)
     try:
@@ -194,10 +244,10 @@ def update_job_ai_status(
         r   = get_redis()
         key = f"job:{job_id}:status"
         r.hset(key, mapping={
-            "status":    status,
-            "progress":  str(progress),
-            "message":   message,
-            "updatedAt": time.strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "status":     status,
+            "progress":   str(progress),
+            "message":    message,
+            "updated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ"),
         })
         r.expire(key, 86_400)   # Refresh 24h TTL on every update
 
@@ -212,6 +262,61 @@ def update_job_ai_status(
     except Exception as e:
         # Non-fatal — broad catch includes OSError, ConnectionRefusedError
         logger.warning("Redis status update failed (non-fatal) | job=%s: %s", job_id, e)
+
+
+def mark_pairs_done(job_id: str, pair_ids: list[str]) -> tuple[str, int, int]:
+    """
+    Record that these pairs have a stored report and advance the job.
+
+    Moves progress through 70–99% while pairs finish and sets COMPLETE (100%)
+    when the number of finished pairs reaches ``pairs_total`` (written by the
+    hash-worker before it produced the pairs). Idempotent per pair ID.
+
+    Returns:
+        (status, pairs_done, pairs_total) after the update. The status is
+        returned unchanged when the job is not in AI_ANALYSIS (e.g. FAILED).
+
+    Raises:
+        redis.RedisError / OSError: propagated — job completion depends on it.
+    """
+    global _mark_done_script
+    if not pair_ids:
+        raise ValueError("mark_pairs_done needs at least one pair id")
+    r = get_redis()
+    if _mark_done_script is None:
+        _mark_done_script = r.register_script(_MARK_DONE_LUA)
+
+    status, done, total = _mark_done_script(
+        keys=[f"job:{job_id}:status", f"job:{job_id}:ai_done"],
+        args=[
+            job_id,
+            time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            JOB_STATUS_TTL,
+            AI_PROGRESS_START,
+            f"job:{job_id}:events",
+            *pair_ids,
+        ],
+    )
+    return str(status), int(done), int(total)
+
+
+class ReportStore:
+    """MinIO + Redis implementation of the ai-worker handler's storage needs."""
+
+    def fetch_source(self, bucket: str, object_key: str) -> str | None:
+        """Return the source, or None if the object does not exist."""
+        try:
+            return fetch_source_from_minio(object_key, bucket)
+        except S3Error as e:
+            if e.code in ("NoSuchKey", "NoSuchBucket"):
+                return None
+            raise
+
+    def store_report(self, job_id: str, pair_id: str, report: dict[str, Any]) -> str:
+        return store_report(job_id, pair_id, report)
+
+    def mark_pairs_done(self, job_id: str, pair_ids: list[str]) -> tuple[str, int, int]:
+        return mark_pairs_done(job_id, pair_ids)
 
 
 # ── Internal helpers ──────────────────────────────────────────────────────────

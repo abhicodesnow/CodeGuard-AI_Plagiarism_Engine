@@ -1,0 +1,19 @@
+# Build context is the repo root for every image (see docker-compose.yml).
+# Keep host build output, dependencies and secrets out of it.
+.git
+**/node_modules
+**/.next
+**/dist
+**/*.tsbuildinfo
+**/__pycache__
+**/*.pyc
+**/.pytest_cache
+**/.venv
+**/venv
+**/build
+**/*.egg-info
+**/.mypy_cache
+**/.ruff_cache
+.env
+.env.*
+!.env.example

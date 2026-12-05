@@ -1,0 +1,92 @@
+"""
+Integration test for report_store.mark_pairs_done (the Lua completion script).
+
+Needs a real Redis: REDIS_HOST / REDIS_PORT (default localhost:6379).
+Skipped when Redis is unreachable.
+Run with: pytest tests/integration/test_progress_tracking.py -v
+"""
+import json
+import os
+import sys
+import uuid
+
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", ".."))
+
+import pytest
+import redis
+
+import report_store
+
+pytestmark = pytest.mark.integration
+
+
+@pytest.fixture
+def r(monkeypatch):
+    client = redis.Redis(
+        host=os.environ.get("REDIS_HOST", "localhost"),
+        port=int(os.environ.get("REDIS_PORT", "6379")),
+        decode_responses=True,
+    )
+    try:
+        client.ping()
+    except Exception:
+        pytest.skip("Redis not reachable")
+    monkeypatch.setattr(report_store, "_redis", client)
+    monkeypatch.setattr(report_store, "_mark_done_script", None)
+    return client
+
+
+@pytest.fixture
+def job(r):
+    job_id = f"test-ai-progress-{uuid.uuid4()}"
+    yield job_id
+    r.delete(f"job:{job_id}:status", f"job:{job_id}:ai_done")
+
+
+def start_ai_analysis(r, job_id, total):
+    r.hset(f"job:{job_id}:status", mapping={
+        "job_id": job_id, "status": "AI_ANALYSIS", "progress": "70", "pairs_total": str(total),
+    })
+
+
+def test_progress_then_complete(r, job):
+    start_ai_analysis(r, job, total=3)
+    sub = r.pubsub()
+    sub.subscribe(f"job:{job}:events")
+    sub.get_message(timeout=1)  # subscribe confirmation
+
+    assert report_store.mark_pairs_done(job, ["p1"]) == ("AI_ANALYSIS", 1, 3)
+    status = r.hgetall(f"job:{job}:status")
+    assert status["progress"] == "79"          # 70 + floor(29 * 1/3)
+    assert status["pairs_done"] == "1"
+    assert status["message"] == "AI analysis: 1/3 pairs analysed"
+
+    event = json.loads(sub.get_message(timeout=1)["data"])
+    assert event == {
+        "jobId": job, "status": "AI_ANALYSIS", "progress": 79,
+        "message": "AI analysis: 1/3 pairs analysed", "timestamp": status["updated_at"],
+    }
+
+    # Redelivered pair: not double-counted
+    assert report_store.mark_pairs_done(job, ["p1"]) == ("AI_ANALYSIS", 1, 3)
+
+    assert report_store.mark_pairs_done(job, ["p2", "p3"]) == ("COMPLETE", 3, 3)
+    status = r.hgetall(f"job:{job}:status")
+    assert (status["status"], status["progress"]) == ("COMPLETE", "100")
+    assert r.ttl(f"job:{job}:status") > 0
+
+
+def test_late_update_never_moves_complete_backwards(r, job):
+    start_ai_analysis(r, job, total=1)
+    assert report_store.mark_pairs_done(job, ["p1"])[0] == "COMPLETE"
+
+    # A late/duplicate batch arrives after completion
+    assert report_store.mark_pairs_done(job, ["p1"])[0] == "COMPLETE"
+    assert r.hget(f"job:{job}:status", "progress") == "100"
+
+
+def test_failed_job_is_left_alone(r, job):
+    r.hset(f"job:{job}:status", mapping={"status": "FAILED", "progress": "0", "pairs_total": "2"})
+
+    assert report_store.mark_pairs_done(job, ["p1", "p2"]) == ("FAILED", 2, 2)
+    assert r.hget(f"job:{job}:status", "status") == "FAILED"

@@ -21,7 +21,7 @@ import json
 import logging
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from typing import Awaitable, Callable
+from typing import Any, Awaitable, Callable
 
 from kafka import KafkaConsumer, KafkaProducer  # type: ignore[import-untyped]
 from kafka.errors import KafkaError  # type: ignore[import-untyped]
@@ -208,17 +208,33 @@ class HashWorkerKafkaClient:
                     )
                     loop.run_until_complete(asyncio.sleep(backoff))
 
-    def produce_suspicious_pair(self, pair: dict[str, object]) -> None:
-        """Publish a SuspiciousPairEvent to the suspicious-pairs topic."""
-        self._producer.send(
+    def produce_suspicious_pair(self, pair: dict[str, object], flush: bool = True) -> Any:
+        """Publish a SuspiciousPairEvent to the suspicious-pairs topic.
+
+        Keyed by jobId so every pair of a job lands on the same partition,
+        which is what the ai-worker's per-job batching expects. Pass
+        ``flush=False`` when sending many pairs, then call :meth:`flush` once.
+
+        Returns the send future; ``future.get(timeout)`` raises if delivery
+        failed (``flush()`` alone does not surface delivery errors).
+        """
+        job_id = pair.get("jobId")
+        future = self._producer.send(
             self._config.suspicious_pairs_topic,
+            key=str(job_id).encode("utf-8") if job_id else None,
             value=pair,
         )
-        self._producer.flush()
+        if flush:
+            self._producer.flush()
         logger.debug(
             "Published suspicious pair | pairId=%s",
             pair.get("pairId", "unknown"),
         )
+        return future
+
+    def flush(self, timeout: float | None = None) -> None:
+        """Block until every buffered message has been delivered (or failed)."""
+        self._producer.flush(timeout=timeout)
 
     def produce_job_complete(self, job_id: str, result_key: str) -> None:
         """Publish a JOB_COMPLETE event to the results topic.
@@ -256,10 +272,14 @@ class HashWorkerKafkaClient:
         )
 
     def health_check(self) -> bool:
-        """Return True if the Kafka broker is reachable. Never raises."""
+        """Return True if the broker answers a metadata request for the input
+        topic (waits up to the producer's max_block_ms). Never raises.
+
+        Not bootstrap_connected(): kafka-python closes the bootstrap connection
+        once it has the cluster metadata, so that reported a healthy broker as down.
+        """
         try:
-            metadata = self._producer.bootstrap_connected()
-            return bool(metadata)
+            return bool(self._producer.partitions_for(self._config.input_topic))
         except Exception:
             return False
 

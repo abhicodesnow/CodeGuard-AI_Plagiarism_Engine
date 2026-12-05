@@ -1,8 +1,11 @@
 "use client";
 
 import React, { useEffect, useState, useCallback } from 'react';
-import { SuspiciousPair, ForensicReport } from '@codeguard/types';
+import type { SuspiciousPair, ForensicReport } from '@codeguard/types';
 import VerdictBadge from './VerdictBadge';
+
+export const REPORT_NOT_READY =
+  'Report not ready yet: the AI analysis of this pair is still running.';
 
 interface ReportModalProps {
   pair: SuspiciousPair | null;
@@ -19,8 +22,11 @@ export default function ReportModal({ pair, jobId, onClose }: ReportModalProps) 
     if (!pair) return;
     setLoading(true);
     setError(null);
-    fetch(`/api/reports/${jobId}/${pair.pairId}`)
+    fetch(`/api/reports/${encodeURIComponent(jobId)}/${encodeURIComponent(pair.pairId)}`)
       .then(r => {
+        if (r.status === 404) {
+          throw new Error(REPORT_NOT_READY);
+        }
         if (!r.ok) {
           throw new Error('Failed to load report');
         }
@@ -66,6 +72,9 @@ export default function ReportModal({ pair, jobId, onClose }: ReportModalProps) 
     return 'bg-slate-500';
   };
 
+  const confidencePct = Math.round(Math.min(1, Math.max(0, report?.confidence ?? 0)) * 100);
+  const inherited = report?.isRepresentative === false;
+
   return (
     <div 
       className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-[rgba(0,0,0,0.7)]"
@@ -103,7 +112,7 @@ export default function ReportModal({ pair, jobId, onClose }: ReportModalProps) 
 
           {error && !loading && (
             <div className="flex flex-col items-center justify-center h-40 space-y-4">
-              <p className="text-red-400">{error}</p>
+              <p className={error === REPORT_NOT_READY ? 'text-slate-300' : 'text-red-400'}>{error}</p>
               <button 
                 onClick={fetchReport}
                 className="px-4 py-2 bg-indigo-600 hover:bg-indigo-700 text-white rounded transition-colors"
@@ -120,16 +129,28 @@ export default function ReportModal({ pair, jobId, onClose }: ReportModalProps) 
                 <VerdictBadge verdict={report.verdict} size="lg" />
               </div>
 
+              {inherited && (
+                <div
+                  className="rounded border border-indigo-700 bg-indigo-950/60 p-3 text-sm text-indigo-200"
+                  data-testid="inherited-verdict"
+                >
+                  Verdict inherited from the most similar pair of a group of{' '}
+                  {report.groupSize ?? 'several'} closely related files
+                  {report.representativePairId ? ` (pair ${report.representativePairId})` : ''}.
+                  Only that pair was sent to the AI; this pair&apos;s own code is shown below.
+                </div>
+              )}
+
               {/* Confidence */}
               <div className="space-y-2">
                 <div className="flex justify-between text-sm">
                   <span className="text-slate-400">Confidence</span>
-                  <span>{Math.round(report.confidence * 100)}%</span>
+                  <span>{confidencePct}%</span>
                 </div>
                 <div className="w-full bg-slate-700 h-2 rounded-full overflow-hidden">
                   <div 
                     className={`h-full ${getConfidenceColor(report.verdict)}`} 
-                    style={{ width: `${report.confidence * 100}%` }}
+                    style={{ width: `${confidencePct}%` }}
                   ></div>
                 </div>
               </div>
@@ -189,9 +210,15 @@ export default function ReportModal({ pair, jobId, onClose }: ReportModalProps) 
         </div>
 
         {/* Footer */}
-        {report?.is_fallback && (
+        {report?.is_fallback && !loading && !error && (
           <div className="p-3 bg-amber-900/50 border-t border-amber-700 text-amber-200 text-sm text-center">
-            Fallback report — LLM was unreachable
+            Fallback report — no AI verdict was produced (the reason is in the analysis above)
+          </div>
+        )}
+        {report && !report.is_fallback && !loading && !error && report.model && (
+          <div className="px-4 py-2 border-t border-slate-800 text-xs text-slate-500 text-right font-mono">
+            {report.model}
+            {report.generatedAt ? ` · ${new Date(report.generatedAt).toLocaleString()}` : ''}
           </div>
         )}
       </div>

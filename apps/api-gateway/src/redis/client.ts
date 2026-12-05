@@ -37,6 +37,10 @@ export const REDIS_KEYS = {
   jobStatus:  (jobId: string) => `job:${jobId}:status`,
   jobEvents:  (jobId: string) => `job:${jobId}:events`,
   jobPairs:   (jobId: string) => `job:${jobId}:pairs`,
+  /** Written by the hash-worker: fileAName, fileBName, similarityScore, ... */
+  pairMeta:   (jobId: string, pairId: string) => `job:${jobId}:pair:${pairId}`,
+  /** Written by the ai-worker once the report is stored: verdict, confidence, objectKey */
+  pairReport: (jobId: string, pairId: string) => `job:${jobId}:report:${pairId}`,
 } as const;
 
 export const JOB_STATUS_TTL = 86_400;  // 24 hours

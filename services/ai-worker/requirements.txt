@@ -20,6 +20,9 @@ networkx==3.3
 # Environment variable loading
 python-dotenv==1.0.1
 
+# OpenAI-compatible LLM client (forensic_analyst.py) — works with OpenAI, Groq, etc.
+openai>=1.40,<4
+
 # Dev / test only
 pytest>=8.1.0
 pytest-asyncio>=0.23.0

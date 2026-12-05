@@ -14,8 +14,9 @@ from __future__ import annotations
 import json
 import logging
 import time
+from collections.abc import Mapping, Sequence
 from enum import Enum
-from typing import Any, Optional
+from typing import Any
 
 import redis as redis_lib
 
@@ -72,17 +73,18 @@ class JobStateManager:
         progress: int = 0,
         message: str = "",
         detail: str | None = None,
+        extra: Mapping[str, object] | None = None,
     ) -> None:
         """Write job status to Redis Hash and publish to Pub/Sub.
 
         Redis Hash ``job:{jobId}:status``:
-            Fields: status, progress, message, updated_at, job_id
+            Fields: status, progress, message, updated_at, job_id, plus any
+            ``extra`` fields (e.g. total_files, pairs_total)
             TTL: refreshed to 24h on every call
 
         Pub/Sub ``job:{jobId}:events``:
-            Payload: JSON with jobId, status, progress, message, timestamp
-            Note: In Phase 2, nobody is subscribed. Messages are dropped.
-            In Phase 3, the API gateway subscribes and bridges to WebSocket.
+            Payload: JSON with jobId, status, progress, message, timestamp.
+            The API gateway subscribes and bridges it to GraphQL subscriptions.
         """
         key = f"job:{job_id}:status"
         now = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
@@ -90,14 +92,17 @@ class JobStateManager:
         # Use detail as message fallback for backward compat
         msg = message or detail or ""
 
-        # Atomic hash update
-        self._client.hset(key, mapping={
+        mapping: dict[str, str] = {k: str(v) for k, v in (extra or {}).items()}
+        mapping.update({
             "status":     status.value,
             "progress":   str(progress),
             "message":    msg,
             "updated_at": now,
             "job_id":     job_id,
         })
+
+        # Atomic hash update
+        self._client.hset(key, mapping=mapping)
         self._client.expire(key, JOB_STATUS_TTL_SECONDS)
 
         # Pub/Sub publish (fire-and-forget — no error if nobody subscribed)
@@ -143,6 +148,35 @@ class JobStateManager:
     def get_job_pairs(self, job_id: str) -> list[str]:
         """Retrieve all suspicious pair IDs for a job."""
         return self._client.lrange(f"job:{job_id}:pairs", 0, -1)
+
+    def store_pairs(self, job_id: str, pairs: Sequence[Mapping[str, Any]]) -> None:
+        """Store suspicious pairs so the API gateway can list them.
+
+        Writes, in one round trip:
+            ``job:{jobId}:pairs``          List of pair IDs, highest score first
+            ``job:{jobId}:pair:{pairId}``  Hash with file names, score and
+                                           fingerprint sizes
+        Also clears ``job:{jobId}:ai_done`` so a re-run of the job counts its
+        AI progress from zero. ``pairs`` are SuspiciousPairEvent dicts.
+        """
+        ordered = sorted(pairs, key=lambda p: float(p["similarityScore"]), reverse=True)
+        pipe = self._client.pipeline(transaction=True)
+        pipe.delete(f"job:{job_id}:pairs", f"job:{job_id}:ai_done")
+        for pair in ordered:
+            meta_key = f"job:{job_id}:pair:{pair['pairId']}"
+            pipe.hset(meta_key, mapping={
+                "pairId":           str(pair["pairId"]),
+                "fileAName":        str(pair["fileAName"]),
+                "fileBName":        str(pair["fileBName"]),
+                "similarityScore":  str(pair["similarityScore"]),
+                "fingerprintSizeA": str(pair.get("fingerprintSizeA", 0)),
+                "fingerprintSizeB": str(pair.get("fingerprintSizeB", 0)),
+            })
+            pipe.expire(meta_key, JOB_PAIRS_TTL_SECONDS)
+        if ordered:
+            pipe.rpush(f"job:{job_id}:pairs", *[str(p["pairId"]) for p in ordered])
+            pipe.expire(f"job:{job_id}:pairs", JOB_PAIRS_TTL_SECONDS)
+        pipe.execute()
 
     def health_check(self) -> bool:
         """Return True if Redis responds to PING. Never raises."""

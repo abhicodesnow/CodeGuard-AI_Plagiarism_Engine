@@ -22,9 +22,11 @@ export interface JobCreatedEvent {
   jobId: string;                      // UUID v4
   bucketName: string;                 // MinIO bucket name
   objectKey: string;                  // MinIO object path: submissions/{jobId}.zip
+  submissionZipKey?: string;          // Legacy alias of objectKey (older hash-workers read this)
   submittedAt: string;                // ISO 8601 UTC
   fileCount: number;                  // From ZIP manifest; used for progress %
-  similarityThreshold: number;        // 0.0–1.0; default 0.7
+  similarityThreshold: number;        // 0.0–1.0; default 0.7 — the hash-worker flags pairs at or above it
+  label?: string;                     // Optional human label (e.g. the uploaded ZIP's name)
 }
 
 // ── Topic: suspicious-pairs ────────────────────────────────────────────────
@@ -38,10 +40,10 @@ export interface SuspiciousPairEvent {
   schemaVersion: 1;
   eventType: 'SUSPICIOUS_PAIR';
   jobId: string;
-  pairId: string;                     // UUID v4; unique per pair within the job
+  pairId: string;                     // sha256(jobId:sorted(fileA|fileB))[:12] — see make_pair_id in shared/schemas.py
   fileAName: string;                  // Original filename from ZIP
   fileBName: string;
-  fileAObjectKey: string;             // MinIO key: extracted/{jobId}/{fileAName}
+  fileAObjectKey: string;             // Reports-bucket key: extracted/{jobId}/{fileAName}
   fileBObjectKey: string;
   similarityScore: number;            // Jaccard similarity 0.0–1.0
   fingerprintSizeA: number;           // |fp_A| — useful for debugging false positives
@@ -137,21 +139,31 @@ export interface DLQHeaders {
 // requires updates in api-gateway, hash-worker, and ai-worker.
 
 export const MINIO_PATHS = {
-  /** Raw ZIP uploads from the API gateway */
+  /** Raw ZIP uploads from the API gateway (submissions bucket) */
   submission: (jobId: string) => `submissions/${jobId}.zip`,
-  /** Extracted source files (one per file in the ZIP) */
+  /** Hash-stage result summary (submissions bucket) */
+  results: (jobId: string) => `results/${jobId}.json`,
+  /** Extracted source of each flagged file (reports bucket; path is sanitised by the hash-worker) */
   extractedFile: (jobId: string, filename: string) => `extracted/${jobId}/${filename}`,
-  /** AI forensic reports (one per suspicious pair) */
+  /** AI forensic reports, one per suspicious pair (reports bucket) */
   forensicReport: (jobId: string, pairId: string) => `reports/${jobId}/${pairId}.json`,
 } as const;
 
 // ── Redis Key Patterns (not Kafka, but kept here as the shared contract) ───
 
 export const REDIS_KEYS = {
+  /** Hash: status, progress, message, updated_at, label, total_files, skipped_files, pairs_total, pairs_done */
   jobStatus: (jobId: string) => `job:${jobId}:status`,
+  /** Pub/Sub channel for status events */
   jobEvents: (jobId: string) => `job:${jobId}:events`,
+  /** List of pair IDs, highest similarity first */
   jobPairs: (jobId: string) => `job:${jobId}:pairs`,
-  pairReport: (pairId: string) => `pair:${pairId}:report`,
+  /** Hash: fileAName, fileBName, similarityScore, fingerprintSizeA/B (written by hash-worker) */
+  pairMeta: (jobId: string, pairId: string) => `job:${jobId}:pair:${pairId}`,
+  /** Hash: verdict, confidence, objectKey (written by ai-worker once the report is stored) */
+  pairReport: (jobId: string, pairId: string) => `job:${jobId}:report:${pairId}`,
+  /** Set of pair IDs whose report is stored — drives AI progress and COMPLETE */
+  aiDone: (jobId: string) => `job:${jobId}:ai_done`,
   workerHeartbeat: (hostname: string) => `worker:${hostname}:heartbeat`,
 } as const;
 
@@ -198,21 +210,39 @@ export const CONSUMER_GROUPS = {
 //   - comparator.py jaccard() return value
 
 // ── Phase 5 Added Types ───────────────────────────────────────────────────
+export type Verdict = 'LIKELY_PLAGIARISM' | 'POSSIBLE_COINCIDENCE' | 'INCONCLUSIVE';
+
 export interface SuspiciousPair {
   pairId: string;
   fileA: string;
   fileB: string;
   similarity: number;
+  /** Set once the ai-worker has stored this pair's report */
+  verdict?: Verdict | null;
+  confidence?: number | null;
 }
 
+/** JSON stored at reports/{jobId}/{pairId}.json in the reports bucket. */
 export interface ForensicReport {
+  schemaVersion?: number;
   pairId: string;
   jobId: string;
-  verdict: 'LIKELY_PLAGIARISM' | 'POSSIBLE_COINCIDENCE' | 'INCONCLUSIVE';
+  fileAName?: string;
+  fileBName?: string;
+  similarityScore?: number;
+  verdict: Verdict;
   confidence: number;
   obfuscation_techniques?: string[];
   evidence_summary: string;
+  /** Source of each file (possibly truncated) for the side-by-side view */
   file_a_diff?: string;
   file_b_diff?: string;
+  /** True when no LLM verdict was produced (LLM unreachable/unconfigured, source missing) */
   is_fallback?: boolean;
+  /** False when the verdict was inherited from the representative pair of a similarity group */
+  isRepresentative?: boolean;
+  representativePairId?: string;
+  groupSize?: number;
+  model?: string | null;
+  generatedAt?: string;
 }

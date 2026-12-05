@@ -30,9 +30,15 @@ class ForensicReport:
     is_fallback: bool     # True if LLM was unreachable and this is a default report
 
 class ForensicAnalyst:
+    """Asks an OpenAI-compatible chat model whether a flagged pair is plagiarism.
+
+    ``openai_client`` may be ``None`` (no API key configured): every pair then
+    gets a fallback INCONCLUSIVE report, so jobs still complete.
+    """
+
     def __init__(
         self,
-        openai_client: AsyncOpenAI,
+        openai_client: AsyncOpenAI | None,
         rate_limiter: TokenBucket,
         semaphore: asyncio.Semaphore,
         model: str = "gpt-4o",
@@ -55,6 +61,11 @@ class ForensicAnalyst:
         Acquire semaphore + rate limiter, call LLM, parse response.
         On total failure: return fallback report, never raise.
         """
+        if self.openai_client is None:
+            return self._fallback_report(
+                pair.pair_id, "no LLM is configured (set LLM_API_KEY to enable AI analysis)",
+            )
+
         async with self.semaphore:
             await self.rate_limiter.acquire(1.0)
             
@@ -109,7 +120,8 @@ class ForensicAnalyst:
             '  "verdict": "LIKELY_PLAGIARISM" | "POSSIBLE_COINCIDENCE" | "INCONCLUSIVE",\n'
             '  "confidence": <float 0.0-1.0>,\n'
             '  "obfuscation_techniques": [<list of strings, empty if none>],\n'
-            '  "evidence_summary": "<2-3 sentence explanation>"\n'
+            '  "evidence_summary": "<2-4 sentences that cite the specific matching code '
+            '(function names, loops, statements) in both files>"\n'
             "}}"
         )
         
@@ -139,17 +151,26 @@ class ForensicAnalyst:
             if verdict not in ('LIKELY_PLAGIARISM', 'POSSIBLE_COINCIDENCE', 'INCONCLUSIVE'):
                 verdict = 'INCONCLUSIVE'
             
+            confidence = min(1.0, max(0.0, float(data.get('confidence', 0.5))))
+            techniques = data.get('obfuscation_techniques') or []
+            if not isinstance(techniques, list):
+                techniques = [techniques]
+
             return ForensicReport(
                 pair_id=pair_id,
                 verdict=verdict,
-                confidence=float(data.get('confidence', 0.5)),
-                obfuscation_techniques=data.get('obfuscation_techniques', []),
-                evidence_summary=data.get('evidence_summary', ''),
+                confidence=confidence,
+                obfuscation_techniques=[str(t) for t in techniques],
+                evidence_summary=str(data.get('evidence_summary', '')),
                 raw_llm_response=raw,
                 is_fallback=False,
             )
-        except (json.JSONDecodeError, KeyError, ValueError):
+        except (json.JSONDecodeError, KeyError, ValueError, TypeError, AttributeError):
             return self._fallback_report(pair_id, f"unparseable response: {raw[:100]}")
+
+    def fallback_report(self, pair_id: str, reason: str) -> ForensicReport:
+        """Public form of :meth:`_fallback_report`, for pairs that cannot be analysed."""
+        return self._fallback_report(pair_id, reason)
 
     def _fallback_report(self, pair_id: str, reason: str) -> ForensicReport:
         """Return a safe default report when LLM is unreachable or unparseable."""
@@ -158,7 +179,7 @@ class ForensicAnalyst:
             verdict="INCONCLUSIVE",
             confidence=0.0,
             obfuscation_techniques=[],
-            evidence_summary=f"Fallback generated due to error: {reason}",
+            evidence_summary=f"No AI verdict: {reason}.",
             raw_llm_response="",
             is_fallback=True,
         )

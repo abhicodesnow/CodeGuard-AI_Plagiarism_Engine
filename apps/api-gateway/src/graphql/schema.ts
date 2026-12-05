@@ -41,7 +41,19 @@ export const typeDefs = /* GraphQL */ `
     progress: Int!
     message: String!
     updatedAt: DateTime
+    createdAt: DateTime
+    """Optional label given at upload (the web app sends the ZIP's file name)."""
+    label: String
+    """Pairs flagged by the hash stage. Null until COMPARING finishes."""
     suspiciousPairCount: Int
+    """Flagged pairs that already have a forensic report."""
+    pairsAnalyzed: Int
+    """C/C++ files parsed and fingerprinted."""
+    totalFiles: Int
+    """Files skipped (too large, not UTF-8, unparseable)."""
+    skippedFiles: Int
+    """Pairs the LSH index proposed for an exact Jaccard check."""
+    candidatePairs: Int
   }
 
   """
@@ -54,6 +66,11 @@ export const typeDefs = /* GraphQL */ `
     fileAName: String
     fileBName: String
     similarityScore: SimilarityScore
+    """LIKELY_PLAGIARISM | POSSIBLE_COINCIDENCE | INCONCLUSIVE. Null until the AI report is stored."""
+    verdict: String
+    """0.0–1.0 confidence of the verdict. Null until the AI report is stored."""
+    confidence: Float
+    """MinIO key of the report in the reports bucket (reports/{jobId}/{pairId}.json)."""
     forensicReportKey: String
   }
 
@@ -116,8 +133,9 @@ export const typeDefs = /* GraphQL */ `
     jobStatus(jobId: ID!): Job
 
     """
-    Retrieve suspicious pairs for a completed job.
-    Returns empty list if job is not yet complete.
+    Suspicious pairs of a job, highest similarity first.
+    Empty until the hash stage has finished comparing. Verdicts fill in as the
+    AI analysis stores each report.
     """
     suspiciousPairs(jobId: ID!): [SuspiciousPair!]!
   }
