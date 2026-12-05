@@ -94,6 +94,27 @@ return {new_status, done, total}
 """
 _mark_done_script: Any = None
 
+# Fail a job that is still waiting for AI analysis (and only then: a job that
+# already reached COMPLETE or FAILED keeps its status). Returns 1 if it failed
+# the job, 0 if it left the status alone.
+#   KEYS: [1] job:{id}:status
+#   ARGV: [1] jobId [2] message [3] now [4] ttl [5] events channel
+_FAIL_JOB_LUA = """
+local status = redis.call('HGET', KEYS[1], 'status')
+if status ~= 'AI_ANALYSIS' then
+  return 0
+end
+redis.call('HSET', KEYS[1], 'status', 'FAILED', 'progress', '0',
+           'message', ARGV[2], 'updated_at', ARGV[3])
+redis.call('EXPIRE', KEYS[1], tonumber(ARGV[4]))
+redis.call('PUBLISH', ARGV[5], cjson.encode({
+  jobId = ARGV[1], status = 'FAILED', progress = 0,
+  message = ARGV[2], timestamp = ARGV[3]
+}))
+return 1
+"""
+_fail_job_script: Any = None
+
 
 def get_minio() -> Minio:
     """Lazy singleton MinIO client."""
@@ -300,6 +321,37 @@ def mark_pairs_done(job_id: str, pair_ids: list[str]) -> tuple[str, int, int]:
     return str(status), int(done), int(total)
 
 
+def done_pairs(job_id: str) -> set[str]:
+    """Pair IDs of *job_id* that already have a stored report."""
+    return set(get_redis().smembers(f"job:{job_id}:ai_done"))
+
+
+def mark_job_failed(job_id: str, message: str) -> bool:
+    """Set the job to FAILED if it is still in AI_ANALYSIS.
+
+    Used when a batch of pairs is given up on (sent to the dead-letter topic):
+    without it the job would wait in AI_ANALYSIS forever.
+
+    Returns:
+        True if the job was failed, False if its status was left alone.
+    """
+    global _fail_job_script
+    r = get_redis()
+    if _fail_job_script is None:
+        _fail_job_script = r.register_script(_FAIL_JOB_LUA)
+    result = _fail_job_script(
+        keys=[f"job:{job_id}:status"],
+        args=[
+            job_id,
+            message,
+            time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            JOB_STATUS_TTL,
+            f"job:{job_id}:events",
+        ],
+    )
+    return int(result) == 1
+
+
 class ReportStore:
     """MinIO + Redis implementation of the ai-worker handler's storage needs."""
 
@@ -317,6 +369,9 @@ class ReportStore:
 
     def mark_pairs_done(self, job_id: str, pair_ids: list[str]) -> tuple[str, int, int]:
         return mark_pairs_done(job_id, pair_ids)
+
+    def done_pairs(self, job_id: str) -> set[str]:
+        return done_pairs(job_id)
 
 
 # ── Internal helpers ──────────────────────────────────────────────────────────
@@ -338,6 +393,7 @@ def _write_report_ref_to_redis(
             "objectKey":  object_key,
             "verdict":    str(report.get("verdict", "UNKNOWN")),
             "confidence": str(report.get("confidence", 0.0)),
+            "needsReview": "1" if report.get("needs_review") else "0",
             "storedAt":   time.strftime("%Y-%m-%dT%H:%M:%SZ"),
         })
         r.expire(key, REPORT_TTL)

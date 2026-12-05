@@ -39,7 +39,7 @@ export const REDIS_KEYS = {
   jobPairs:   (jobId: string) => `job:${jobId}:pairs`,
   /** Written by the hash-worker: fileAName, fileBName, similarityScore, ... */
   pairMeta:   (jobId: string, pairId: string) => `job:${jobId}:pair:${pairId}`,
-  /** Written by the ai-worker once the report is stored: verdict, confidence, objectKey */
+  /** Written by the ai-worker once the report is stored: verdict, confidence, objectKey, needsReview */
   pairReport: (jobId: string, pairId: string) => `job:${jobId}:report:${pairId}`,
 } as const;
 

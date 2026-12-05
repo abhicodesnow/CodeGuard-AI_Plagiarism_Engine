@@ -39,9 +39,11 @@ create_bucket() {
 }
 
 # ── codeguard-submissions ────────────────────────────────────────────────────────
-# Stores: raw ZIP files uploaded by instructors
-# Path pattern: submissions/{jobId}.zip
-# Lifecycle: expire after 30 days (ZIPs are large; results are what matter)
+# Stores: raw ZIP files uploaded by instructors, and the hash stage's summary
+# Path patterns:
+#   submissions/{jobId}.zip   ← uploaded ZIP
+#   results/{jobId}.json      ← hash-stage summary (files, LSH candidates, pairs)
+# Lifecycle: both expire after 30 days (ZIPs are large; the reports are what matter)
 create_bucket "codeguard-submissions"
 
 cat > /tmp/submissions-lifecycle.json << 'LIFECYCLE_EOF'
@@ -56,13 +58,23 @@ cat > /tmp/submissions-lifecycle.json << 'LIFECYCLE_EOF'
       "Expiration": {
         "Days": 30
       }
+    },
+    {
+      "ID": "expire-hash-results",
+      "Status": "Enabled",
+      "Filter": {
+        "Prefix": "results/"
+      },
+      "Expiration": {
+        "Days": 30
+      }
     }
   ]
 }
 LIFECYCLE_EOF
 
 mc ilm import "${ALIAS}/codeguard-submissions" < /tmp/submissions-lifecycle.json
-echo "  ✓ Lifecycle policy applied (30-day expiry on submissions/)"
+echo "  ✓ Lifecycle policy applied (30-day expiry on submissions/ and results/)"
 
 # ── codeguard-reports ────────────────────────────────────────────────────────
 # Stores: LLM forensic JSON reports + extracted C++ source files

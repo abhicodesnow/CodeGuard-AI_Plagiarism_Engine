@@ -4,12 +4,16 @@ The Kafka consumer (kafka_client.run_consumer_loop) collects the pairs of one
 job into a batch and calls :func:`handle_pair_batch` with them. For each job:
 
 1. Parse the events (shared contract: shared/schemas.py) and drop duplicates.
+   Pairs that already have a report (redelivered after a restart) are only
+   marked done again, never re-analysed.
 2. Group pairs into similarity groups ("cheating rings") with the deduplicator.
    Only the most similar pair of each group goes to the LLM.
 3. For each group: fetch both sources from MinIO, analyse the representative
    pair, store its report, then store an inherited report for every other pair
    of the group (no extra LLM call).
-4. Mark the group's pairs done. Once every pair of the job has a report, the
+4. Flag pairs a person should check (review.py): very similar pairs the AI
+   did not call plagiarism, and files that look like they address the AI.
+5. Mark the group's pairs done. Once every pair of the job has a report, the
    job becomes COMPLETE (report_store.mark_pairs_done).
 
 Groups are processed concurrently; ForensicAnalyst's semaphore and rate
@@ -47,6 +51,7 @@ _ensure_shared_on_path()
 from deduplicator import build_synthetic_report, deduplicate_pairs  # noqa: E402
 from forensic_analyst import ForensicAnalyst, ForensicReport, PairInput  # noqa: E402
 from kafka_client import PermanentFailure  # noqa: E402
+from review import review_reasons  # noqa: E402
 from schemas import SuspiciousPairEvent  # noqa: E402
 
 logger = logging.getLogger("codeguard.ai-handler")
@@ -60,6 +65,9 @@ class AIWorkerConfig:
     report_source_chars: int = 20_000
     # Bucket holding extracted/{jobId}/{file} sources (uploaded by the hash-worker).
     reports_bucket: str = "codeguard-reports"
+    # A pair at least this similar that the AI does not call plagiarism is
+    # flagged for human review (review.py).
+    review_similarity: float = 0.9
 
 
 class ReportSink(Protocol):
@@ -70,6 +78,8 @@ class ReportSink(Protocol):
     def store_report(self, job_id: str, pair_id: str, report: dict[str, Any]) -> str: ...
 
     def mark_pairs_done(self, job_id: str, pair_ids: list[str]) -> tuple[str, int, int]: ...
+
+    def done_pairs(self, job_id: str) -> set[str]: ...
 
 
 def truncate_source(source: str, max_chars: int) -> str:
@@ -117,7 +127,40 @@ def build_report_document(
         "groupSize":              group_size,
         "model":                  None if report.is_fallback else model,
         "generatedAt":            time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "needs_review":           False,
+        "review_reasons":         [],
     }
+
+
+def flag_for_review(
+    doc: dict[str, Any],
+    sources: dict[str, str],
+    config: AIWorkerConfig,
+    *,
+    inherited_from: dict[str, Any] | None = None,
+) -> None:
+    """Set ``needs_review`` / ``review_reasons`` on a report document.
+
+    ``inherited_from`` is the representative's document when *doc* inherits
+    its verdict: if that pair was flagged for its code, so is this one.
+    """
+    reasons = review_reasons(
+        verdict=str(doc.get("verdict", "")),
+        is_fallback=bool(doc.get("is_fallback")),
+        similarity=float(doc.get("similarityScore") or 0.0),
+        sources=sources,
+        review_similarity=config.review_similarity,
+    )
+    if inherited_from is not None and any(
+        "prompt injection" in r for r in inherited_from.get("review_reasons", [])
+    ):
+        reasons.append(
+            "The verdict is inherited from "
+            f"{inherited_from.get('fileAName')} \u2194 {inherited_from.get('fileBName')}, "
+            "whose code looks like it addresses the AI reviewer."
+        )
+    doc["needs_review"] = bool(reasons)
+    doc["review_reasons"] = reasons
 
 
 def _parse_batch(
@@ -167,6 +210,7 @@ async def handle_pair_batch(
             **dataclasses.asdict(fallback),
             "isRepresentative": True, "representativePairId": pair_id, "groupSize": 2,
             "generatedAt": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            "needs_review": False, "review_reasons": [],
         }
         doc.pop("pair_id", None)
         await asyncio.to_thread(sink.store_report, job_id, pair_id, doc)
@@ -184,6 +228,22 @@ async def _process_job(
     sink: ReportSink,
     config: AIWorkerConfig,
 ) -> None:
+    # Kafka delivers at least once: after a restart or a failed attempt some
+    # pairs of the batch may already have a report. Don't pay for them twice.
+    # Marking them done again is idempotent, and it still matters: if the hash
+    # stage re-ran meanwhile, the job's status went back and needs the count.
+    done = await asyncio.to_thread(sink.done_pairs, job_id)
+    already = [e.pairId for e in events if e.pairId in done]
+    if already:
+        status, n_done, total = await asyncio.to_thread(sink.mark_pairs_done, job_id, already)
+        logger.info(
+            "job=%s: %d redelivered pair(s) already have a report | %s %d/%d",
+            job_id, len(already), status, n_done, total,
+        )
+        events = [e for e in events if e.pairId not in done]
+        if not events:
+            return
+
     by_id = {e.pairId: e for e in events}
     dedup = deduplicate_pairs([dataclasses.asdict(e) for e in events])
 
@@ -238,6 +298,9 @@ async def _process_job(
             rep, report, source_a or "", source_b or "",
             model=analyst.model, group_size=len(group_files), config=config,
         )
+        flag_for_review(
+            rep_doc, {rep.fileAName: source_a or "", rep.fileBName: source_b or ""}, config,
+        )
         await asyncio.to_thread(sink.store_report, job_id, rep_id, rep_doc)
 
         for pair_id in member_ids:
@@ -250,13 +313,18 @@ async def _process_job(
             )
             doc["file_a_diff"] = truncate_source(src_a or "", config.report_source_chars)
             doc["file_b_diff"] = truncate_source(src_b or "", config.report_source_chars)
+            flag_for_review(
+                doc, {member.fileAName: src_a or "", member.fileBName: src_b or ""}, config,
+                inherited_from=rep_doc,
+            )
             await asyncio.to_thread(sink.store_report, job_id, pair_id, doc)
 
         status, done, total = await asyncio.to_thread(sink.mark_pairs_done, job_id, member_ids)
         logger.info(
-            "[ai-worker] %s → %s (%.2f)%s | job=%s %s %d/%d",
+            "[ai-worker] %s → %s (%.2f)%s%s | job=%s %s %d/%d",
             rep_id, report.verdict, report.confidence,
             f" +{len(member_ids) - 1} inherited" if len(member_ids) > 1 else "",
+            " | needs review" if rep_doc["needs_review"] else "",
             job_id, status, done, total,
         )
 

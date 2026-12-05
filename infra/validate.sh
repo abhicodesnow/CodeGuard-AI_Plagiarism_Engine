@@ -107,21 +107,28 @@ check "Kafka port 9093 is mapped to host" bash -c "
 # ── MinIO ─────────────────────────────────────────────────────────────────────
 header "MinIO Buckets & Lifecycle"
 
-check "Bucket codeguard-submissions exists" bash -c "
-  docker run --rm --network $NETWORK --entrypoint sh minio/mc:latest \
-    -c 'mc alias set local http://minio:9000 codeguard codeguard-secret-change-in-prod >/dev/null 2>&1 && \
-        mc ls local/codeguard-submissions >/dev/null 2>&1'
-"
-check "Bucket codeguard-reports exists" bash -c "
-  docker run --rm --network $NETWORK --entrypoint sh minio/mc:latest \
-    -c 'mc alias set local http://minio:9000 codeguard codeguard-secret-change-in-prod >/dev/null 2>&1 && \
-        mc ls local/codeguard-reports >/dev/null 2>&1'
-"
-check "codeguard-submissions lifecycle policy applied" bash -c "
-  docker run --rm --network $NETWORK --entrypoint sh minio/mc:latest \
-    -c 'mc alias set local http://minio:9000 codeguard codeguard-secret-change-in-prod >/dev/null 2>&1 && \
-        mc ilm ls local/codeguard-submissions' | grep -q 'expire-raw-submissions'
-"
+# Run mc in the image the stack's minio-init used (MC_IMAGE) with the
+# credentials the minio container was started with (MINIO_ACCESS_KEY/SECRET_KEY)
+MC_IMAGE=$(docker inspect -f '{{.Config.Image}}' codeguard-minio-init 2>/dev/null || echo minio/mc:latest)
+minio_env() {
+  docker inspect -f '{{range .Config.Env}}{{println .}}{{end}}' codeguard-minio | sed -n "s/^$1=//p"
+}
+export MINIO_USER MINIO_PASS
+MINIO_USER=$(minio_env MINIO_ROOT_USER)
+MINIO_PASS=$(minio_env MINIO_ROOT_PASSWORD)
+mc_run() {
+  docker run --rm --network "$NETWORK" -e MINIO_USER -e MINIO_PASS --entrypoint sh "$MC_IMAGE" -c \
+    "mc alias set local http://minio:9000 \"\$MINIO_USER\" \"\$MINIO_PASS\" >/dev/null 2>&1 && $1"
+}
+lifecycle_applied() {
+  local rules
+  rules=$(mc_run "mc ilm ls local/codeguard-submissions") &&
+    grep -q 'expire-raw-submissions' <<<"$rules" && grep -q 'expire-hash-results' <<<"$rules"
+}
+
+check "Bucket codeguard-submissions exists" mc_run "mc ls local/codeguard-submissions >/dev/null 2>&1"
+check "Bucket codeguard-reports exists" mc_run "mc ls local/codeguard-reports >/dev/null 2>&1"
+check "codeguard-submissions lifecycle policy applied" lifecycle_applied
 
 # ── Redis ─────────────────────────────────────────────────────────────────────
 header "Redis"
@@ -149,9 +156,11 @@ header "Host Access (for Dev B's Python tests)"
 check "MinIO S3 API reachable at localhost:9000" bash -c "
   curl -sf -o /dev/null http://localhost:9000/minio/health/live
 "
-check "Redis reachable at localhost:6379" bash -c "
-  docker exec codeguard-redis redis-cli -h localhost ping | grep -q PONG
-"
+# Published as 6380 so it can't clash with a Redis already running on the host
+check "Redis reachable at localhost:6380" bash -c '
+  exec 3<>/dev/tcp/127.0.0.1/6380 && printf "PING\r\n" >&3 &&
+  read -r -t 3 reply <&3 && [[ $reply == +PONG* ]]
+'
 
 # ── Dev tooling (optional — only if running with --profile dev) ────────────────
 if docker inspect codeguard-kafka-ui &>/dev/null; then

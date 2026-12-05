@@ -26,6 +26,9 @@ const VERDICT_COLORS: Record<Verdict, string> = {
   INCONCLUSIVE:         '#94a3b8', // slate-400
 };
 
+/** Pairs a person should check before trusting the AI verdict */
+export const REVIEW_COLOR = '#a855f7'; // violet
+
 const getSimilarityColor = (similarity: number) => {
   if (similarity >= 0.85) return '#ef4444'; // red
   if (similarity >= 0.70) return '#f59e0b'; // amber
@@ -34,10 +37,12 @@ const getSimilarityColor = (similarity: number) => {
 };
 
 /**
- * Once the AI verdict is in, the edge takes the verdict's colour. Until then it
- * is dashed and coloured by structural similarity.
+ * Once the AI verdict is in, the edge takes the verdict's colour, or violet if
+ * the pair needs a human check. Until then it is dashed and coloured by
+ * structural similarity.
  */
-export const getEdgeColor = (pair: Pick<SuspiciousPair, 'similarity' | 'verdict'>) => {
+export const getEdgeColor = (pair: Pick<SuspiciousPair, 'similarity' | 'verdict' | 'needsReview'>) => {
+  if (pair.verdict && pair.needsReview) return REVIEW_COLOR;
   const byVerdict = pair.verdict ? VERDICT_COLORS[pair.verdict as Verdict] : undefined;
   return byVerdict ?? getSimilarityColor(pair.similarity);
 };
@@ -125,6 +130,7 @@ const LEGEND: Array<{ label: string; color: string; dashed?: boolean }> = [
   { label: 'Likely plagiarism',    color: VERDICT_COLORS.LIKELY_PLAGIARISM },
   { label: 'Possible coincidence', color: VERDICT_COLORS.POSSIBLE_COINCIDENCE },
   { label: 'Inconclusive',         color: VERDICT_COLORS.INCONCLUSIVE },
+  { label: 'Needs human review',   color: REVIEW_COLOR },
   { label: 'Awaiting AI verdict',  color: '#e2e8f0', dashed: true },
 ];
 
@@ -159,7 +165,7 @@ export default function ForensicGraph({ jobId, pairs, onEdgeClick }: ForensicGra
         id: p.pairId,
         source: aFirst ? p.fileA : p.fileB,
         target: aFirst ? p.fileB : p.fileA,
-        label: `${Math.round(p.similarity * 100)}%`,
+        label: `${Math.round(p.similarity * 100)}%${p.verdict && p.needsReview ? ' · review' : ''}`,
         labelStyle: { fill: '#e2e8f0', fontFamily: 'monospace', fontSize: 11 },
         labelBgStyle: { fill: '#0f172a' },
         style: {

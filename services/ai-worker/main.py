@@ -14,6 +14,9 @@ LLM configuration (any OpenAI-compatible chat-completions API):
     LLM_API_URL     Base URL, e.g. https://api.openai.com/v1 or
                     https://api.groq.com/openai/v1 (falls back to OPENAI_BASE_URL)
     LLM_MODEL       Model name (falls back to OPENAI_MODEL; default gpt-4o-mini)
+    LLM_REVIEW_SIMILARITY
+                    Pairs at least this similar (default 0.9) that the AI does
+                    not call plagiarism are flagged for human review.
 """
 
 from __future__ import annotations
@@ -100,7 +103,13 @@ def build_analyst() -> "ForensicAnalyst":
 def run_kafka_worker() -> int:
     from handler import AIWorkerConfig, handle_pair_batch
     from kafka_client import run_consumer_loop
-    from report_store import BUCKET_REPORTS, ReportStore, ensure_report_bucket, get_redis
+    from report_store import (
+        BUCKET_REPORTS,
+        ReportStore,
+        ensure_report_bucket,
+        get_redis,
+        mark_job_failed,
+    )
 
     # Health checks — exit non-zero so the container restarts if infra is down
     try:
@@ -120,13 +129,20 @@ def run_kafka_worker() -> int:
         max_source_chars=analyst.max_source_chars,
         report_source_chars=int(_env("REPORT_SOURCE_CHARS", default="20000")),
         reports_bucket=BUCKET_REPORTS,
+        review_similarity=float(_env("LLM_REVIEW_SIMILARITY", default="0.9")),
     )
 
     async def handler(payloads: list[dict]) -> None:
         await handle_pair_batch(payloads, analyst=analyst, sink=sink, config=config)
 
+    def give_up(job_id: str, reason: str) -> None:
+        # The batch went to the dead-letter topic: fail the job rather than
+        # leave it in AI_ANALYSIS forever.
+        if mark_job_failed(job_id, f"AI analysis failed: {reason[:300]}"):
+            logger.error("[ai-worker] job=%s marked FAILED", job_id)
+
     logger.info("[ai-worker] listening on suspicious-pairs topic")
-    run_consumer_loop(handler)
+    run_consumer_loop(handler, on_give_up=give_up)
     return 0
 
 

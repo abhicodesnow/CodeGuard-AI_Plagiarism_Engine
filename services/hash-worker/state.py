@@ -32,9 +32,13 @@ class JobStatus(str, Enum):
         PARSING      → set by hash-worker when tree-sitter AST loop starts
         HASHING      → set by hash-worker when Winnowing fingerprinting starts
         COMPARING    → set by hash-worker when pairwise Jaccard comparison starts
-        AI_ANALYSIS  → set by ai-worker when first LLM call fires
-        COMPLETE     → set by ai-worker after last ForensicResult is stored
+        AI_ANALYSIS  → set by hash-worker when it hands the pairs to the ai-worker
+        COMPLETE     → set by ai-worker after the last report is stored
+                       (by hash-worker when no pair was flagged)
         FAILED       → set by either worker on unrecoverable error
+
+    A worker that restarts mid-job redoes its stage, so the status can move
+    back (e.g. COMPARING → EXTRACTING) while that happens.
     """
 
     PENDING     = "PENDING"
@@ -177,6 +181,39 @@ class JobStateManager:
             pipe.rpush(f"job:{job_id}:pairs", *[str(p["pairId"]) for p in ordered])
             pipe.expire(f"job:{job_id}:pairs", JOB_PAIRS_TTL_SECONDS)
         pipe.execute()
+
+    def start_attempt(self, job_id: str) -> int:
+        """Count one more attempt at the hash stage of *job_id*; returns the count.
+
+        Kept in ``job:{jobId}:hash_attempts`` (24h TTL). Counting in Redis
+        rather than in memory means a worker that crashes on a job, again and
+        again, still reaches the limit across restarts.
+        """
+        key = f"job:{job_id}:hash_attempts"
+        pipe = self._client.pipeline(transaction=True)
+        pipe.incr(key)
+        pipe.expire(key, JOB_STATUS_TTL_SECONDS)
+        count, _ = pipe.execute()
+        return int(count)
+
+    def mark_handed_off(self, job_id: str) -> None:
+        """Record that the hash stage finished: every pair is acknowledged by
+        Kafka (or the job is COMPLETE). Written last, so its presence proves a
+        redelivered JOB_CREATED has nothing left to do."""
+        key = f"job:{job_id}:status"
+        self._client.hset(key, "handed_off", "1")
+        self._client.expire(key, JOB_STATUS_TTL_SECONDS)
+
+    def is_handed_off(self, job_id: str) -> bool:
+        """True if the hash stage of *job_id* already finished (see mark_handed_off).
+
+        AI_ANALYSIS alone is not enough: it is set before the pairs are produced.
+        COMPLETE is: it is only reached once every pair is analysed.
+        """
+        handed_off, status = self._client.hmget(
+            f"job:{job_id}:status", ["handed_off", "status"],
+        )
+        return handed_off == "1" or status == JobStatus.COMPLETE.value
 
     def health_check(self) -> bool:
         """Return True if Redis responds to PING. Never raises."""

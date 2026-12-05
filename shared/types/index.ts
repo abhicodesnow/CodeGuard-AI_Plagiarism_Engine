@@ -160,7 +160,7 @@ export const REDIS_KEYS = {
   jobPairs: (jobId: string) => `job:${jobId}:pairs`,
   /** Hash: fileAName, fileBName, similarityScore, fingerprintSizeA/B (written by hash-worker) */
   pairMeta: (jobId: string, pairId: string) => `job:${jobId}:pair:${pairId}`,
-  /** Hash: verdict, confidence, objectKey (written by ai-worker once the report is stored) */
+  /** Hash: verdict, confidence, objectKey, needsReview "1"/"0" (written by ai-worker once the report is stored) */
   pairReport: (jobId: string, pairId: string) => `job:${jobId}:report:${pairId}`,
   /** Set of pair IDs whose report is stored — drives AI progress and COMPLETE */
   aiDone: (jobId: string) => `job:${jobId}:ai_done`,
@@ -220,6 +220,8 @@ export interface SuspiciousPair {
   /** Set once the ai-worker has stored this pair's report */
   verdict?: Verdict | null;
   confidence?: number | null;
+  /** True when a person should check the AI verdict (see ForensicReport.review_reasons) */
+  needsReview?: boolean | null;
 }
 
 /** JSON stored at reports/{jobId}/{pairId}.json in the reports bucket. */
@@ -245,4 +247,11 @@ export interface ForensicReport {
   groupSize?: number;
   model?: string | null;
   generatedAt?: string;
+  /**
+   * True when a person should check the verdict: the pair is very similar but
+   * the AI did not call it plagiarism, or a file looks like it addresses the
+   * AI grader (prompt injection). review_reasons says which, in plain words.
+   */
+  needs_review?: boolean;
+  review_reasons?: string[];
 }

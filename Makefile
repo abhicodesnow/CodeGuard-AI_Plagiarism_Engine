@@ -14,6 +14,15 @@
 # Detect Docker network name dynamically
 NETWORK := $(shell docker network ls --format '{{.Name}}' 2>/dev/null | grep codeguard-net | head -1)
 
+# Each Python service has its own virtualenv (see its README); use it when it
+# exists, else whatever `python` is on PATH. Override with HASH_PY= / AI_PY=.
+venv_python = $(firstword $(wildcard $(CURDIR)/$(1)/.venv/bin/python $(CURDIR)/$(1)/.venv/Scripts/python.exe) python)
+HASH_PY ?= $(call venv_python,services/hash-worker)
+AI_PY   ?= $(call venv_python,services/ai-worker)
+
+# Where `docker compose up` publishes the infra on this machine
+TEST_INFRA_ENV := MINIO_ENDPOINT=localhost:9000 REDIS_HOST=localhost REDIS_PORT=6380 KAFKA_BROKERS=localhost:9093
+
 # ── Default target ─────────────────────────────────────────────────────────────
 help:
 	@echo ""
@@ -54,8 +63,8 @@ help:
 	@echo "  make gql-status J=<job-id>   Query job status via GraphQL"
 	@echo ""
 	@echo "Testing:"
-	@echo "  make test-unit         Run unit tests (no infra required)"
-	@echo "  make test-integration  Run integration tests (requires infra-up)"
+	@echo "  make test-unit         Unit tests of every service (no infra required)"
+	@echo "  make test-integration  Python integration tests (requires docker compose up)"
 	@echo ""
 	@echo "Logs:"
 	@echo "  make logs-kafka        Tail Kafka logs"
@@ -181,15 +190,14 @@ hash-shell:
 # ── Testing ───────────────────────────────────────────────────────────────────
 
 test-unit:
-	cd services/hash-worker && \
-	  python -m pytest tests/unit/ -v --tb=short
+	cd services/hash-worker && $(HASH_PY) -m pytest -m "not integration" -q --tb=short
+	cd services/ai-worker && $(AI_PY) -m pytest tests/unit -q --tb=short
+	pnpm --filter @codeguard/api-gateway test
+	pnpm --filter @codeguard/web test
 
 test-integration:
-	cd services/hash-worker && \
-	  MINIO_ENDPOINT=localhost:9000 \
-	  REDIS_HOST=localhost \
-	  KAFKA_BROKERS=localhost:9093 \
-	  python -m pytest tests/integration/ -v --tb=short
+	cd services/hash-worker && $(TEST_INFRA_ENV) $(HASH_PY) -m pytest -m integration -v --tb=short
+	cd services/ai-worker && $(TEST_INFRA_ENV) $(AI_PY) -m pytest tests/integration -v --tb=short
 
 # ── API Gateway ───────────────────────────────────────────────────────────
 

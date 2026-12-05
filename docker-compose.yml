@@ -6,6 +6,9 @@
 #
 #   docker compose up --build        → open http://localhost:3000
 #
+# Published ports listen on 127.0.0.1 only. To reach the stack from other
+# machines set BIND_HOST=0.0.0.0 in .env (and put real MinIO credentials there).
+#
 # The AI stage needs an OpenAI-compatible API key (LLM_API_KEY in .env). Without
 # one the pipeline still completes and every report is an INCONCLUSIVE fallback.
 
@@ -35,7 +38,7 @@ services:
     hostname: zookeeper
     networks: [codeguard-net]
     ports:
-      - "2181:2181"
+      - "${BIND_HOST:-127.0.0.1}:2181:2181"
     environment:
       ZOOKEEPER_CLIENT_PORT: 2181
       ZOOKEEPER_TICK_TIME: 2000
@@ -60,8 +63,8 @@ services:
     hostname: kafka
     networks: [codeguard-net]
     ports:
-      - "9092:9092"      # Internal broker (used by all containers)
-      - "9093:9093"      # External broker (used by host-machine tooling like kafkacat)
+      - "${BIND_HOST:-127.0.0.1}:9092:9092"      # Internal broker (used by all containers)
+      - "${BIND_HOST:-127.0.0.1}:9093:9093"      # External broker (used by host-machine tooling like kafkacat)
     depends_on:
       zookeeper:
         condition: service_healthy
@@ -140,7 +143,7 @@ services:
     hostname: redis
     networks: [codeguard-net]
     ports:
-      - "6380:6379"
+      - "${BIND_HOST:-127.0.0.1}:6380:6379"
     command: redis-server /usr/local/etc/redis/redis.conf
     volumes:
       - redis-data:/data
@@ -161,8 +164,8 @@ services:
     hostname: minio
     networks: [codeguard-net]
     ports:
-      - "9000:9000"      # S3-compatible API
-      - "9001:9001"      # MinIO Web Console (browse at http://localhost:9001)
+      - "${BIND_HOST:-127.0.0.1}:9000:9000"      # S3-compatible API
+      - "${BIND_HOST:-127.0.0.1}:9001:9001"      # MinIO Web Console (browse at http://localhost:9001)
     environment:
       MINIO_ROOT_USER: ${MINIO_ACCESS_KEY:-codeguard}
       MINIO_ROOT_PASSWORD: ${MINIO_SECRET_KEY:-codeguard-secret-change-in-prod}
@@ -206,7 +209,7 @@ services:
     hostname: kafka-ui
     networks: [codeguard-net]
     ports:
-      - "8080:8080"
+      - "${BIND_HOST:-127.0.0.1}:8080:8080"
     depends_on:
       kafka:
         condition: service_healthy
@@ -227,7 +230,7 @@ services:
     hostname: redis-ui
     networks: [codeguard-net]
     ports:
-      - "8081:8081"
+      - "${BIND_HOST:-127.0.0.1}:8081:8081"
     depends_on:
       redis:
         condition: service_healthy
@@ -246,7 +249,7 @@ services:
     hostname: api-gateway
     networks: [codeguard-net]
     ports:
-      - "4000:4000"
+      - "${BIND_HOST:-127.0.0.1}:4000:4000"
     depends_on:
       # Topics and buckets must exist (topic auto-creation is off)
       kafka-init:
@@ -259,7 +262,9 @@ services:
       <<: *infra-env
       PORT: "4000"
       NODE_ENV: production
-      API_MAX_UPLOAD_SIZE_MB: "500"
+      API_MAX_UPLOAD_SIZE_MB: ${API_MAX_UPLOAD_SIZE_MB:-500}
+      # Uploads stream to MinIO in parts of this size (memory per upload in flight)
+      MINIO_PART_SIZE_MB: ${MINIO_PART_SIZE_MB:-8}
       CORS_ORIGIN: ${CORS_ORIGIN:-http://localhost:3000}
     healthcheck:
       test: wget -qO- http://localhost:4000/health || exit 1
@@ -291,6 +296,20 @@ services:
       # Used only when a job doesn't carry its own threshold (the web UI sends 0.70)
       SUSPICIOUS_PAIR_THRESHOLD: ${SUSPICIOUS_PAIR_THRESHOLD:-0.6}
       MAX_FILE_BYTES: ${MAX_FILE_BYTES:-500000}
+      LSH_THRESHOLD: ${LSH_THRESHOLD:-0.5}
+      LSH_NUM_PERM: ${LSH_NUM_PERM:-128}
+      # Fingerprints: k-gram length and winnowing window (changing them changes every score)
+      WINNOW_K: ${WINNOW_K:-5}
+      WINNOW_W: ${WINNOW_W:-4}
+      # A job whose hash stage was cut short this many times (worker crashes) is FAILED
+      MAX_JOB_ATTEMPTS: ${MAX_JOB_ATTEMPTS:-5}
+      # ZIP-bomb limits: download size, entries, decompressed C/C++ bytes, ratio
+      MAX_ZIP_BYTES: ${MAX_ZIP_BYTES:-1073741824}
+      MAX_ZIP_ENTRIES: ${MAX_ZIP_ENTRIES:-50000}
+      MAX_ZIP_SOURCE_BYTES: ${MAX_ZIP_SOURCE_BYTES:-209715200}
+      MAX_ZIP_RATIO: ${MAX_ZIP_RATIO:-100}
+      # Longest one job may run before Kafka gives it to another worker
+      KAFKA_MAX_POLL_INTERVAL_MS: ${KAFKA_MAX_POLL_INTERVAL_MS:-3600000}
       LOG_LEVEL: ${LOG_LEVEL:-info}
     restart: unless-stopped
 
@@ -324,6 +343,8 @@ services:
       LLM_MAX_SOURCE_CHARS: ${LLM_MAX_SOURCE_CHARS:-4000}
       LLM_TEMPERATURE: ${LLM_TEMPERATURE:-0.2}
       LLM_MAX_TOKENS: ${LLM_MAX_TOKENS:-1000}
+      # Pairs this similar whose verdict isn't LIKELY_PLAGIARISM are flagged for review
+      LLM_REVIEW_SIMILARITY: ${LLM_REVIEW_SIMILARITY:-0.9}
       AI_BATCH_WINDOW_SECONDS: ${AI_BATCH_WINDOW_SECONDS:-2.0}
       AI_MAX_BATCH_SIZE: ${AI_MAX_BATCH_SIZE:-500}
       LOG_LEVEL: ${LOG_LEVEL:-info}
@@ -345,7 +366,7 @@ services:
     hostname: web
     networks: [codeguard-net]
     ports:
-      - "3000:3000"
+      - "${BIND_HOST:-127.0.0.1}:3000:3000"
     depends_on:
       api-gateway:
         condition: service_healthy

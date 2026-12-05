@@ -4,20 +4,24 @@
  * - Mutation.uploadSubmissions: ZIP → MinIO → Redis PENDING → Kafka JOB_CREATED → 202
  * - Query.jobStatus: Redis HGETALL
  * - Query.suspiciousPairs: Redis LRANGE pair IDs
- * - Subscription.jobStatusUpdated: withFilter(jobId) on Redis Pub/Sub events
+ * - Subscription.jobStatusUpdated: current status, then live events, until COMPLETE/FAILED
  */
 
-import { withFilter } from 'graphql-subscriptions';
 import { GraphQLError } from 'graphql';
 import { v4 as uuidv4 } from 'uuid';
 import { z } from 'zod';
 
-import { streamZipToMinio, UploadError } from '../../storage/upload.handler.js';
+import type { PendingUpload } from '../../storage/upload.handler.js';
 import { publishJobCreated, TOPICS } from '../../kafka/producer.js';
-import { initJobStatus, getJobStatusRecord, getJobPairDetails } from '../../redis/job-state.js';
+import {
+  initJobStatus,
+  getJobStatusRecord,
+  getJobPairDetails,
+  readJobStatusEvent,
+} from '../../redis/job-state.js';
 import { REDIS_KEYS } from '../../redis/client.js';
 import { BUCKET_SUBMISSIONS } from '../../storage/minio.client.js';
-import { getPubSub, JOB_STATUS_UPDATED } from '../../redis/pubsub.js';
+import { subscribeToJobStatus, type JobStatusEvent } from '../../redis/job-events.js';
 import type { CodeguardContext } from '../context.js';
 
 // ── Input validation ────────────────────────────────────────────────────────
@@ -64,11 +68,9 @@ export const resolvers = {
         });
       }
 
-      // The upload handler is invoked from the multipart middleware.
-      // Check if the file was already parsed and attached to the request.
-      const uploadResult = (req as any).__codeguardUpload as
-        | { objectKey: string; sizeBytes: number; jobId: string }
-        | undefined;
+      // The multipart middleware (index.ts) already streamed the ZIP to MinIO.
+      // Unless this resolver claims it, it is removed after the response.
+      const uploadResult = (req as any).__codeguardUpload as PendingUpload | undefined;
 
       if (!uploadResult) {
         throw new GraphQLError(
@@ -122,6 +124,7 @@ export const resolvers = {
         );
       }
 
+      uploadResult.claimed = true;   // the job owns the ZIP now
       console.log(
         `[mutation] Upload complete | job=${jobId} | key=${uploadResult.objectKey} | size=${uploadResult.sizeBytes}`,
       );
@@ -180,6 +183,7 @@ export const resolvers = {
         verdict:           pair.verdict,
         confidence:        pair.confidence,
         forensicReportKey: pair.reportKey,
+        needsReview:       pair.needsReview,
       }));
     },
   },
@@ -190,23 +194,14 @@ export const resolvers = {
   Subscription: {
     jobStatusUpdated: {
       /**
-       * withFilter ensures each subscriber ONLY receives events for their
-       * specific jobId. Without this filter, subscriber A watching job-001
-       * would receive events for job-002 — a correctness bug + data leak.
+       * The job's current status first, then its live events (only this
+       * job's: the event bus is keyed by jobId); completes after COMPLETE or
+       * FAILED. Unknown jobs fail with NOT_FOUND. See redis/job-events.ts.
        */
-      subscribe: withFilter(
-        () => getPubSub().asyncIterator<{ jobStatusUpdated: unknown }>(JOB_STATUS_UPDATED),
-        (
-          payload: { jobStatusUpdated: { jobId: string } },
-          variables: { jobId: string },
-        ) => {
-          return payload.jobStatusUpdated.jobId === variables.jobId;
-        },
-      ),
+      subscribe: (_parent: unknown, { jobId }: { jobId: string }) =>
+        subscribeToJobStatus(jobId, readJobStatusEvent),
 
-      resolve: (payload: { jobStatusUpdated: unknown }) => {
-        return payload.jobStatusUpdated;
-      },
+      resolve: (event: JobStatusEvent) => event,
     },
   },
 };

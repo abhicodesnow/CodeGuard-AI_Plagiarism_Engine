@@ -33,6 +33,7 @@ const GET_JOB_DASHBOARD = gql`
       similarity: similarityScore
       verdict
       confidence
+      needsReview
     }
   }
 `;
@@ -87,6 +88,7 @@ export default function JobPage({ params }: { params: { jobId: string } }) {
     [rawPairs],
   );
 
+  const reviewCount = pairs.filter((p) => p.verdict && p.needsReview).length;
   const isTerminal = job?.status === "COMPLETE" || job?.status === "FAILED";
   const took = isTerminal ? elapsed(job) : null;
   const stats: string[] = [];
@@ -175,6 +177,15 @@ export default function JobPage({ params }: { params: { jobId: string } }) {
               {pairs.length}
             </span>
           </div>
+
+          {reviewCount > 0 && (
+            <div className="text-right" data-testid="needs-review-count">
+              <span className="block text-xs text-violet-400">Need Review</span>
+              <span className="text-lg font-bold font-mono text-violet-300">
+                {reviewCount}
+              </span>
+            </div>
+          )}
         </div>
       </header>
 

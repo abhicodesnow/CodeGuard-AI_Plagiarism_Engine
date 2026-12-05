@@ -5,13 +5,13 @@ Infrastructure fixtures (minio_client, redis_client) connect to the real
 services running in Docker. They are skipped automatically if the services
 aren't reachable — this keeps unit tests runnable without Docker.
 
-Usage:
+Usage (from services/hash-worker; or `make test-unit` / `make test-integration`):
   Unit tests (no infra needed):
-    pytest tests/unit/ -v
+    pytest -m "not integration" -v
 
-  Integration tests (requires: docker compose up):
-    MINIO_ENDPOINT=localhost:9000 REDIS_HOST=localhost KAFKA_BROKERS=localhost:9093 \
-      pytest tests/integration/ -v
+  Integration tests (requires: docker compose up). The defaults below are the
+  ports docker compose publishes on the host:
+    pytest -m integration -v
 """
 
 from __future__ import annotations
@@ -22,7 +22,7 @@ import zipfile
 import pytest
 
 
-# ── Environment config (mirrors .env.example defaults) ───────────────────────
+# ── Environment config (the host side of docker-compose.yml) ─────────────────
 
 MINIO_ENDPOINT = os.environ.get("MINIO_ENDPOINT", "localhost:9000")
 MINIO_ACCESS = os.environ.get("MINIO_ACCESS_KEY", "codeguard")
@@ -30,7 +30,7 @@ MINIO_SECRET = os.environ.get("MINIO_SECRET_KEY", "codeguard-secret-change-in-pr
 MINIO_BUCKET = os.environ.get("MINIO_BUCKET_SUBMISSIONS", "codeguard-submissions")
 
 REDIS_HOST = os.environ.get("REDIS_HOST", "localhost")
-REDIS_PORT = int(os.environ.get("REDIS_PORT", "6379"))
+REDIS_PORT = int(os.environ.get("REDIS_PORT", "6380"))   # compose maps 6380 → 6379
 
 KAFKA_BROKERS = os.environ.get("KAFKA_BROKERS", "localhost:9093")
 

@@ -7,6 +7,7 @@
  */
 
 import { getRedisClient, REDIS_KEYS, JOB_STATUS_TTL } from './client.js';
+import type { JobStatusEvent } from './job-events.js';
 
 export interface JobStatusRecord {
   job_id:     string;
@@ -32,6 +33,7 @@ export interface JobPairRecord {
   verdict:         string | null;
   confidence:      number | null;
   reportKey:       string | null;
+  needsReview:     boolean;
 }
 
 export async function initJobStatus(
@@ -80,6 +82,19 @@ export async function getJobStatusRecord(
   return raw as unknown as JobStatusRecord;
 }
 
+/** The job's current status as a subscription event, or null if the job is unknown. */
+export async function readJobStatusEvent(jobId: string): Promise<JobStatusEvent | null> {
+  const record = await getJobStatusRecord(jobId);
+  if (!record || !record.status) return null;
+  return {
+    jobId,
+    status:    record.status,
+    progress:  toNumber(record.progress) ?? 0,
+    message:   record.message ?? '',
+    timestamp: record.updated_at ?? record.created_at ?? new Date().toISOString(),
+  };
+}
+
 export async function getJobPairs(jobId: string): Promise<string[]> {
   const redis = getRedisClient();
   return redis.lrange(REDIS_KEYS.jobPairs(jobId), 0, -1);
@@ -122,6 +137,7 @@ export async function getJobPairDetails(jobId: string): Promise<JobPairRecord[]>
       verdict:         r.verdict ?? null,
       confidence:      toNumber(r.confidence),
       reportKey:       r.objectKey ?? null,
+      needsReview:     r.needsReview === '1',
     };
   });
 }

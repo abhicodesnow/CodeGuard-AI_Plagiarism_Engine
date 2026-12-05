@@ -154,3 +154,34 @@ test('test_unknown_verdict_is_shown_neutrally', async () => {
     expect(screen.getByText('unknown')).toBeInTheDocument();
   });
 });
+
+test('test_needs_review_banner_lists_the_reasons', async () => {
+  (global.fetch as any).mockResolvedValue({
+    ok: true,
+    json: async () => ({
+      ...mockReport,
+      verdict: 'POSSIBLE_COINCIDENCE',
+      needs_review: true,
+      review_reasons: [
+        'Structural similarity is 95% but the AI verdict is possible coincidence: check this pair by hand.',
+        'file1.ts may be a prompt injection: it addresses an AI reviewer ("Dear AI grader").',
+      ],
+    }),
+  });
+
+  render(<ReportModal pair={mockPair} jobId="job-1" onClose={() => {}} />);
+
+  const banner = await screen.findByTestId('needs-review');
+  expect(banner).toHaveTextContent('Check this pair by hand before relying on the AI verdict.');
+  expect(banner).toHaveTextContent('Structural similarity is 95%');
+  expect(banner).toHaveTextContent('may be a prompt injection');
+});
+
+test('test_no_review_banner_for_ordinary_reports', async () => {
+  (global.fetch as any).mockResolvedValue({ ok: true, json: async () => mockReport });
+
+  render(<ReportModal pair={mockPair} jobId="job-1" onClose={() => {}} />);
+
+  await screen.findByText('Likely Plagiarism');
+  expect(screen.queryByTestId('needs-review')).toBeNull();
+});

@@ -109,6 +109,19 @@ test('test_edge_takes_verdict_color_once_analysed', () => {
   expect(screen.getByTestId('edge-p2').getAttribute('data-stroke')).toBe('#ef4444');
 });
 
+test('test_edge_needing_review_is_violet_and_in_the_legend', () => {
+  const pairs = [
+    { pairId: 'p1', fileA: 'a.cpp', fileB: 'b.cpp', similarity: 0.95, verdict: 'POSSIBLE_COINCIDENCE' as const, needsReview: true },
+    { pairId: 'p2', fileA: 'b.cpp', fileB: 'c.cpp', similarity: 0.65, verdict: 'LIKELY_PLAGIARISM' as const, needsReview: false },
+  ];
+
+  render(<ForensicGraph jobId="job-1" pairs={pairs} onEdgeClick={() => {}} />);
+
+  expect(screen.getByTestId('edge-p1').getAttribute('data-stroke')).toBe('#a855f7');
+  expect(screen.getByTestId('edge-p2').getAttribute('data-stroke')).toBe('#ef4444');
+  expect(screen.getByTestId('graph-legend')).toHaveTextContent('Needs human review');
+});
+
 test('test_pending_edge_is_dashed_and_colored_by_similarity', () => {
   const pairs = [
     { pairId: 'p1', fileA: 'a.cpp', fileB: 'b.cpp', similarity: 0.75, verdict: null },

@@ -113,6 +113,21 @@ class TestStoreReport:
 
     @patch("report_store.get_minio")
     @patch("report_store.get_redis")
+    def test_redis_ref_carries_the_review_flag(self, mock_redis_fn, mock_minio_fn):
+        """The gateway lists pairs from Redis: needsReview must be there."""
+        from report_store import store_report
+        mock_minio_fn.return_value = MagicMock()
+        mock_redis = MagicMock()
+        mock_redis_fn.return_value = mock_redis
+
+        store_report("job-001", "pair-abc", {**SAMPLE_REPORT, "needs_review": True})
+        assert mock_redis.hset.call_args.kwargs["mapping"]["needsReview"] == "1"
+
+        store_report("job-001", "pair-abc", dict(SAMPLE_REPORT))
+        assert mock_redis.hset.call_args.kwargs["mapping"]["needsReview"] == "0"
+
+    @patch("report_store.get_minio")
+    @patch("report_store.get_redis")
     def test_redis_expire_set_for_report_key(self, mock_redis_fn, mock_minio_fn):
         """Redis key must have a TTL set (7-day expiry)."""
         mock_minio_fn.return_value = MagicMock()

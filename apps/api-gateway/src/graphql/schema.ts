@@ -19,7 +19,8 @@ export const typeDefs = /* GraphQL */ `
 
   """
   Job status state machine.
-  Transitions are monotonically forward — a job never goes backward.
+  Transitions move forward, except that a stage restarts from its beginning
+  when a worker crashed while running it.
   """
   enum JobStatus {
     PENDING
@@ -72,6 +73,13 @@ export const typeDefs = /* GraphQL */ `
     confidence: Float
     """MinIO key of the report in the reports bucket (reports/{jobId}/{pairId}.json)."""
     forensicReportKey: String
+    """
+    True when a person should check the AI verdict: the pair is very similar
+    but the AI did not call it plagiarism, or a file looks like it addresses
+    the AI grader. The report's review_reasons says which. False until the
+    report is stored.
+    """
+    needsReview: Boolean!
   }
 
   """
@@ -147,8 +155,10 @@ export const typeDefs = /* GraphQL */ `
     """
     Subscribe to real-time status updates for a specific job.
 
-    Events are published by hash and AI workers via Redis Pub/Sub.
-    The subscription completes when status reaches COMPLETE or FAILED.
+    The first event is the job's current status (so a late subscriber, or one
+    to a finished job, is never left waiting); then come the events the hash
+    and AI workers publish via Redis Pub/Sub. The subscription completes after
+    COMPLETE or FAILED. Fails with NOT_FOUND for an unknown or expired job.
     """
     jobStatusUpdated(jobId: ID!): JobStatusEvent!
   }

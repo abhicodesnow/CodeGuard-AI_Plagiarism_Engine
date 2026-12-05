@@ -174,10 +174,15 @@ def mock_kafka_client() -> MagicMock:
 
 @pytest.fixture
 def mock_state_manager() -> MagicMock:
-    """Mock JobStateManager with update_status and publish_event stubbed."""
+    """Mock JobStateManager with update_status and publish_event stubbed.
+
+    Behaves like a job seen for the first time: not handed off, attempt 1.
+    """
     mgr = MagicMock()
     mgr.update_status = MagicMock()
     mgr.publish_event = MagicMock()
+    mgr.is_handed_off = MagicMock(return_value=False)
+    mgr.start_attempt = MagicMock(return_value=1)
     return mgr
 
 

@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import io
 import json
+import os
 import subprocess
 import sys
 import zipfile
@@ -20,6 +21,12 @@ import pytest
 
 from minio_client import MinIOClient, ZipEntry
 from state import JobStateManager, JobStatus, JOB_STATUS_TTL_SECONDS
+
+# Redis as `docker compose up` publishes it on the host (see docker-compose.yml);
+# REDIS_HOST / REDIS_PORT point the integration tests elsewhere.
+REDIS_URL = (
+    f"redis://{os.environ.get('REDIS_HOST', 'localhost')}:{os.environ.get('REDIS_PORT', '6380')}"
+)
 
 
 # ─── Helpers ──────────────────────────────────────────────────────────
@@ -37,9 +44,9 @@ def _make_zip(files: dict[str, str | bytes]) -> bytes:
 
 
 def _mock_get_object(zip_bytes: bytes) -> MagicMock:
-    """Create a mock MinIO get_object response returning *zip_bytes*."""
+    """Create a mock MinIO get_object response streaming *zip_bytes* (read(n) chunks)."""
     response = MagicMock()
-    response.read.return_value = zip_bytes
+    response.read.side_effect = io.BytesIO(zip_bytes).read
     response.close = MagicMock()
     response.release_conn = MagicMock()
     return response
@@ -136,7 +143,7 @@ class TestStateKeyPattern:
     def test_state_key_pattern(self) -> None:
         mock_redis = MagicMock()
         with patch("state.redis_lib.from_url", return_value=mock_redis):
-            manager = JobStateManager(redis_url="redis://localhost:6379")
+            manager = JobStateManager(redis_url=REDIS_URL)
             manager.update_status("test-123", JobStatus.PENDING)
 
             mock_redis.hset.assert_called_once()
@@ -150,7 +157,7 @@ class TestStateTTLIsSet:
     def test_state_ttl_is_set(self) -> None:
         mock_redis = MagicMock()
         with patch("state.redis_lib.from_url", return_value=mock_redis):
-            manager = JobStateManager(redis_url="redis://localhost:6379")
+            manager = JobStateManager(redis_url=REDIS_URL)
             manager.update_status("test-456", JobStatus.HASHING, progress=50, message="Computing")
 
             mock_redis.expire.assert_called_once_with("job:test-456:status", JOB_STATUS_TTL_SECONDS)
@@ -162,7 +169,7 @@ class TestStateProgressTracking:
     def test_state_progress_tracking(self) -> None:
         mock_redis = MagicMock()
         with patch("state.redis_lib.from_url", return_value=mock_redis):
-            manager = JobStateManager(redis_url="redis://localhost:6379")
+            manager = JobStateManager(redis_url=REDIS_URL)
             manager.update_status(
                 "test-prog", JobStatus.PARSING, progress=25, message="Parsing file 5 of 20",
             )
@@ -181,7 +188,7 @@ class TestStatePubSubOnUpdate:
     def test_pubsub_fires_on_update(self) -> None:
         mock_redis = MagicMock()
         with patch("state.redis_lib.from_url", return_value=mock_redis):
-            manager = JobStateManager(redis_url="redis://localhost:6379")
+            manager = JobStateManager(redis_url=REDIS_URL)
             manager.update_status("test-pub", JobStatus.EXTRACTING, progress=5, message="Downloading")
 
             mock_redis.publish.assert_called_once()
@@ -200,7 +207,7 @@ class TestStatePublishIsJson:
     def test_state_publish_is_json(self) -> None:
         mock_redis = MagicMock()
         with patch("state.redis_lib.from_url", return_value=mock_redis):
-            manager = JobStateManager(redis_url="redis://localhost:6379")
+            manager = JobStateManager(redis_url=REDIS_URL)
             payload = {"status": "COMPLETE", "jobId": "test-789"}
             manager.publish_event("test-789", payload)
 
@@ -217,7 +224,7 @@ class TestSetJobPairs:
     def test_set_job_pairs(self) -> None:
         mock_redis = MagicMock()
         with patch("state.redis_lib.from_url", return_value=mock_redis):
-            manager = JobStateManager(redis_url="redis://localhost:6379")
+            manager = JobStateManager(redis_url=REDIS_URL)
             manager.set_job_pairs("test-pairs", ["pair-a", "pair-b", "pair-c"])
 
             mock_redis.delete.assert_called_once_with("job:test-pairs:pairs")
@@ -257,7 +264,7 @@ class TestRedisHealthCheck:
     """JobStateManager.health_check() returns True when Redis is up."""
 
     def test_redis_health_check(self) -> None:
-        manager = JobStateManager(redis_url="redis://localhost:6379")
+        manager = JobStateManager(redis_url=REDIS_URL)
         assert manager.health_check() is True
 
 
@@ -268,7 +275,7 @@ class TestRedisStateRoundTrip:
     def test_redis_state_round_trip(self) -> None:
         import redis as redis_lib
 
-        manager = JobStateManager(redis_url="redis://localhost:6379")
+        manager = JobStateManager(redis_url=REDIS_URL)
         job_id = "test-roundtrip-001"
 
         try:
@@ -282,11 +289,11 @@ class TestRedisStateRoundTrip:
             assert "updated_at" in result
 
             # TTL should be set
-            r = redis_lib.from_url("redis://localhost:6379", decode_responses=True)
+            r = redis_lib.from_url(REDIS_URL, decode_responses=True)
             ttl = r.ttl(f"job:{job_id}:status")
             assert ttl > 0, f"TTL should be positive, got {ttl}"
         finally:
-            r = redis_lib.from_url("redis://localhost:6379", decode_responses=True)
+            r = redis_lib.from_url(REDIS_URL, decode_responses=True)
             r.delete(f"job:{job_id}:status")
 
 
@@ -297,7 +304,7 @@ class TestRedisJobPairsRoundTrip:
     def test_redis_job_pairs_round_trip(self) -> None:
         import redis as redis_lib
 
-        manager = JobStateManager(redis_url="redis://localhost:6379")
+        manager = JobStateManager(redis_url=REDIS_URL)
         job_id = "test-pairs-001"
 
         try:
@@ -305,7 +312,7 @@ class TestRedisJobPairsRoundTrip:
             result = manager.get_job_pairs(job_id)
             assert result == ["pair-aaa", "pair-bbb", "pair-ccc"]
         finally:
-            r = redis_lib.from_url("redis://localhost:6379", decode_responses=True)
+            r = redis_lib.from_url(REDIS_URL, decode_responses=True)
             r.delete(f"job:{job_id}:pairs")
 
 
@@ -444,8 +451,7 @@ class TestFullPipelineOnRealZip:
                     "MINIO_ENDPOINT": "localhost:9000",
                     "MINIO_ACCESS_KEY": "codeguard",
                     "MINIO_SECRET_KEY": "codeguard-secret-change-in-prod",
-                    "REDIS_HOST": "localhost",
-                    "REDIS_PORT": "6379",
+                    "REDIS_URL": REDIS_URL,
                 },
             )
 
@@ -480,7 +486,7 @@ class TestFullPipelineOnRealZip:
                 assert pair["fileAObjectKey"].startswith("extracted/")
 
             # Verify Redis status (now HGETALL instead of GET)
-            r = redis_lib.from_url("redis://localhost:6379", decode_responses=True)
+            r = redis_lib.from_url(REDIS_URL, decode_responses=True)
             status_data = r.hgetall(f"job:{job_id}:status")
             assert status_data, "Redis status hash not found"
             assert status_data["status"] == "COMPLETE"
@@ -501,7 +507,7 @@ class TestFullPipelineOnRealZip:
             except Exception:
                 pass
             try:
-                r = redis_lib.from_url("redis://localhost:6379", decode_responses=True)
+                r = redis_lib.from_url(REDIS_URL, decode_responses=True)
                 r.delete(f"job:{job_id}:status")
                 r.delete(f"job:{job_id}:pairs")
             except Exception:
@@ -531,8 +537,7 @@ class TestPipelineFailsGracefullyOnMissingZip:
                 "MINIO_ENDPOINT": "localhost:9000",
                 "MINIO_ACCESS_KEY": "codeguard",
                 "MINIO_SECRET_KEY": "codeguard-secret-change-in-prod",
-                "REDIS_HOST": "localhost",
-                "REDIS_PORT": "6379",
+                "REDIS_URL": REDIS_URL,
             },
         )
 
@@ -542,7 +547,7 @@ class TestPipelineFailsGracefullyOnMissingZip:
         )
 
         # Verify Redis status is FAILED (now HGETALL)
-        r = redis_lib.from_url("redis://localhost:6379", decode_responses=True)
+        r = redis_lib.from_url(REDIS_URL, decode_responses=True)
         status_data = r.hgetall(f"job:{job_id}:status")
         assert status_data, "Redis status hash not found after failure"
         assert status_data["status"] == "FAILED"

@@ -25,6 +25,7 @@ from typing import Any, Awaitable, Callable
 
 from kafka import KafkaConsumer, KafkaProducer  # type: ignore[import-untyped]
 from kafka.errors import KafkaError  # type: ignore[import-untyped]
+from kafka.structs import OffsetAndMetadata, TopicPartition  # type: ignore[import-untyped]
 
 logger = logging.getLogger("codeguard.kafka-client")
 
@@ -45,6 +46,10 @@ class KafkaConfig:
     max_retries: int = 3
     retry_backoff_seconds: float = 2.0
     poll_timeout_ms: int = 1000
+    # Longest a single job may take before the broker assumes the worker is
+    # stuck and hands its partitions to another member. Jobs are CPU-bound and
+    # can take minutes, so this is far above Kafka's 5-minute default.
+    max_poll_interval_ms: int = 3_600_000
 
 
 # Type alias for the async message handler function
@@ -58,20 +63,28 @@ class HashWorkerKafkaClient:
     The producer publishes suspicious pairs, job-complete events, and
     routes unrecoverable failures to the dead-letter queue.
 
-    Manual offset commit only — never auto-commits.
+    Offsets are committed manually, one message at a time, after the handler
+    has finished with it (or it went to the DLQ). A worker that dies mid-job
+    therefore gets the same message again after a restart: at-least-once
+    delivery. The handler makes redelivery safe (see handler.handle_job_created).
     """
 
     def __init__(self, config: KafkaConfig) -> None:
         self._config = config
         self._shutdown = False
 
+        # One record per poll: commit() then covers exactly the message that
+        # was processed, and the time between polls is one job, not a batch.
+        # Values stay raw bytes: decoding in a value_deserializer would raise
+        # inside poll() and wedge the consumer on one malformed message.
         self._consumer = KafkaConsumer(
             config.input_topic,
             bootstrap_servers=config.broker,
             group_id=config.consumer_group,
             enable_auto_commit=False,
             auto_offset_reset="earliest",
-            value_deserializer=lambda m: json.loads(m.decode("utf-8")),
+            max_poll_records=1,
+            max_poll_interval_ms=config.max_poll_interval_ms,
         )
 
         self._producer = KafkaProducer(
@@ -100,9 +113,9 @@ class HashWorkerKafkaClient:
         """Start consuming from input_topic in a blocking loop.
 
         For each message:
-          1. Deserialise JSON payload (done by consumer's value_deserializer)
+          1. Decode the JSON payload (undecodable → DLQ, commit, next)
           2. Call ``handler(payload)`` with retry logic
-          3. On success: commit offset manually
+          3. On success: commit this message's offset
           4. On failure after MAX_RETRIES: route to DLQ, commit offset
 
         Never stops unless ``self.shutdown`` is set to ``True`` (via SIGTERM).
@@ -119,6 +132,7 @@ class HashWorkerKafkaClient:
                 # poll() returns dict of {TopicPartition: [ConsumerRecord, ...]}
                 records = self._consumer.poll(
                     timeout_ms=self._config.poll_timeout_ms,
+                    max_records=1,
                 )
 
                 if not records:
@@ -133,16 +147,19 @@ class HashWorkerKafkaClient:
                                 "completing in-flight message before exit"
                             )
 
-                        payload = message.value
-                        raw_message = (
-                            json.dumps(payload).encode("utf-8")
-                            if isinstance(payload, dict)
-                            else message.value
-                        )
-
-                        self._process_with_retry(
-                            handler, payload, raw_message, loop,
-                        )
+                        raw_message = _raw_bytes(message.value)
+                        payload = _decode_payload(message.value)
+                        if payload is None:
+                            logger.error(
+                                "[hash-worker] Undecodable message at offset %s — routing to DLQ",
+                                getattr(message, "offset", "?"),
+                            )
+                            self.produce_to_dlq(raw_message, "message is not a JSON object")
+                            self._commit(message)
+                        else:
+                            self._process_with_retry(
+                                handler, payload, raw_message, loop, message,
+                            )
 
                         if self._shutdown:
                             logger.info(
@@ -157,12 +174,34 @@ class HashWorkerKafkaClient:
             loop.close()
             logger.info("[hash-worker] Consumer loop ended")
 
+    def _commit(self, message: Any = None) -> None:
+        """Commit the offset after *message* (all consumed offsets if None).
+
+        A failed commit is logged, not raised: it means the group rebalanced
+        while the job ran, and the message will be delivered again, which the
+        handler treats as a redelivery.
+        """
+        try:
+            if message is None:
+                self._consumer.commit()
+            else:
+                self._consumer.commit({
+                    TopicPartition(message.topic, message.partition):
+                        OffsetAndMetadata(message.offset + 1, "", -1),
+                })
+        except KafkaError as exc:
+            logger.warning(
+                "[hash-worker] Offset commit failed (%s) — the message will be redelivered",
+                exc,
+            )
+
     def _process_with_retry(
         self,
         handler: MessageHandler,
         payload: dict[str, object],
         raw_message: bytes,
         loop: asyncio.AbstractEventLoop,
+        message: Any = None,
     ) -> None:
         """Execute handler with retry logic.
 
@@ -177,7 +216,7 @@ class HashWorkerKafkaClient:
             try:
                 loop.run_until_complete(handler(payload))
                 # Success — commit and return
-                self._consumer.commit()
+                self._commit(message)
                 return
             except ValueError as e:
                 # Unrecoverable — skip retries, route to DLQ immediately
@@ -187,7 +226,7 @@ class HashWorkerKafkaClient:
                     attempt, config.max_retries, e,
                 )
                 self.produce_to_dlq(raw_message, str(e))
-                self._consumer.commit()
+                self._commit(message)
                 return
             except Exception as e:
                 if attempt == config.max_retries:
@@ -197,7 +236,7 @@ class HashWorkerKafkaClient:
                         config.max_retries, e,
                     )
                     self.produce_to_dlq(raw_message, str(e))
-                    self._consumer.commit()
+                    self._commit(message)
                     return
                 else:
                     backoff = config.retry_backoff_seconds * attempt
@@ -265,8 +304,13 @@ class HashWorkerKafkaClient:
             "error": error,
             "failedAt": datetime.now(timezone.utc).isoformat(),
         }
-        self._producer.send(self._config.dlq_topic, value=event)
+        future = self._producer.send(self._config.dlq_topic, value=event)
         self._producer.flush()
+        try:
+            future.get(timeout=30)
+        except Exception as exc:  # the offset is committed anyway: don't wedge the queue
+            logger.error("DLQ delivery failed (%s) — dropping message | error=%s", exc, error[:200])
+            return
         logger.warning(
             "Routed message to DLQ | error=%s", error[:200],
         )
@@ -297,3 +341,23 @@ class HashWorkerKafkaClient:
             logger.warning("Error closing consumer: %s", e)
 
         logger.info("[hash-worker] Kafka client closed")
+
+
+def _raw_bytes(value: object) -> bytes:
+    """The message value as bytes, for the DLQ copy."""
+    if isinstance(value, (bytes, bytearray)):
+        return bytes(value)
+    return json.dumps(value).encode("utf-8")
+
+
+def _decode_payload(value: object) -> dict[str, object] | None:
+    """Decode a message value into a JSON object, or None if it isn't one."""
+    if isinstance(value, dict):
+        return value
+    if not isinstance(value, (bytes, bytearray)):
+        return None
+    try:
+        decoded = json.loads(bytes(value).decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        return None
+    return decoded if isinstance(decoded, dict) else None

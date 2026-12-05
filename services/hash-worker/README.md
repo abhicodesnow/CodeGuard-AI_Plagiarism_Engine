@@ -28,7 +28,7 @@ pip install -e ".[dev]"
 ### Unit tests (no Docker required)
 
 ```bash
-pytest tests/unit/ -v
+pytest -m "not integration" -v
 ```
 
 ### Integration tests (requires running infra)
@@ -37,12 +37,13 @@ pytest tests/unit/ -v
 # First, start infrastructure from repo root:
 # docker compose up -d
 
-# Then run with env vars pointing at host-exposed ports:
-$env:MINIO_ENDPOINT="localhost:9000"
-$env:REDIS_HOST="localhost"
-$env:KAFKA_BROKERS="localhost:9093"
-pytest tests/integration/ -v
+# The tests default to the ports docker compose publishes on the host
+# (MinIO localhost:9000, Redis localhost:6380, Kafka localhost:9093);
+# MINIO_ENDPOINT, REDIS_HOST, REDIS_PORT and KAFKA_BROKERS override them.
+pytest -m integration -v
 ```
+
+From the repo root, `make test-unit` and `make test-integration` run these together with the other services' tests.
 
 ## Project Structure
 

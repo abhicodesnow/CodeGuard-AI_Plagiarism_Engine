@@ -72,6 +72,7 @@ Set these in `.env`; `docker compose` passes them to the services. The service h
 | LLM_MAX_CONCURRENT | ai-worker | 5 | Max concurrent LLM requests |
 | LLM_REQUESTS_PER_SECOND | ai-worker | 5 | LLM request rate limit |
 | LLM_MAX_SOURCE_CHARS | ai-worker | 4000 | Characters of each file sent to the LLM |
+| LLM_REVIEW_SIMILARITY | ai-worker | 0.9 | Pairs at least this similar whose verdict isn't LIKELY_PLAGIARISM are flagged "needs review" (as are pairs whose code seems to address the AI reviewer) |
 | MINIO_ACCESS_KEY | all | codeguard | MinIO access key (also the MinIO root user) |
 | MINIO_SECRET_KEY | all | codeguard-secret-change-in-prod | MinIO secret key (also the MinIO root password) |
 | MINIO_IMAGE / MC_IMAGE | compose | minio/minio, minio/mc | Images for the `minio` and `minio-init` services |
@@ -79,8 +80,18 @@ Set these in `.env`; `docker compose` passes them to the services. The service h
 | LSH_THRESHOLD | hash-worker | 0.5 | LSH pre-filter similarity threshold |
 | LSH_NUM_PERM | hash-worker | 128 | Number of MinHash permutations |
 | MAX_FILE_BYTES | hash-worker | 500000 | Files larger than this are skipped |
+| WINNOW_K / WINNOW_W | hash-worker | 5 / 4 | Fingerprint k-gram length and winnowing window. Changing them changes every score |
+| MAX_JOB_ATTEMPTS | hash-worker | 5 | A job whose hash stage was cut short this many times (worker crashes) is FAILED |
+| MAX_ZIP_BYTES | hash-worker | 1073741824 (1 GiB) | Largest ZIP the worker downloads |
+| MAX_ZIP_ENTRIES | hash-worker | 50000 | Most entries a ZIP may list |
+| MAX_ZIP_SOURCE_BYTES | hash-worker | 209715200 (200 MiB) | Most C/C++ source decompressed per job |
+| MAX_ZIP_RATIO | hash-worker | 100 | A C/C++ entry of 64 MiB or more that compresses better than this is a ZIP bomb: the job fails |
+| KAFKA_MAX_POLL_INTERVAL_MS | hash-worker | 3600000 | Longest one job may run before Kafka hands it to another worker |
+| API_MAX_UPLOAD_SIZE_MB | api-gateway | 500 | Largest upload accepted (413 above it) |
+| MINIO_PART_SIZE_MB | api-gateway | 8 | Uploads stream to MinIO in parts of this size (min 5): the memory one upload holds |
 | CORS_ORIGIN | api-gateway | http://localhost:3000 | Origin allowed to call the gateway |
 | NEXT_PUBLIC_API_URL / _WS_URL / _UPLOAD_URL | web (build time) | http://localhost:4000/graphql (ws:// for WS) | Gateway URLs the **browser** calls |
+| BIND_HOST | compose | 127.0.0.1 | Interface the published ports listen on. `0.0.0.0` exposes Kafka, Redis and MinIO too: change the MinIO credentials first |
 
 Running a service directly on your machine instead: use the published ports (`KAFKA_BROKERS=localhost:9093`, `REDIS_HOST=localhost`, `REDIS_PORT=6380`, `MINIO_ENDPOINT=localhost`).
 
@@ -113,16 +124,17 @@ python main.py --kafka
 ## Running tests
 
 ```bash
-# Algorithm unit tests (no infra needed)
-cd services/hash-worker
-pytest test_algo.py test_phase1.py -v
+# Unit tests of every service: hash-worker, ai-worker, api-gateway, web (no infra needed)
+make test-unit
 
-# Integration tests (requires docker compose up)
-pytest test_phase2.py -m integration -v
+# Python integration tests against the running stack (docker compose up)
+make test-integration
 
 # TypeScript typecheck
 pnpm typecheck
 ```
+
+Each Python service has its own virtualenv (`services/<service>/.venv`, set up as in [services/hash-worker/README.md](services/hash-worker/README.md)); the Makefile uses it when it exists. Integration tests reach the infra through the ports docker compose publishes (Redis on 6380, Kafka on 9093, MinIO on 9000).
 
 ## Job state machine
 

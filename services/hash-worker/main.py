@@ -119,9 +119,10 @@ def run_pipeline(
     if state is None:
         state = _build_state_manager()
 
-    config = WorkerConfig(
+    # Env defaults (winnowing, ZIP limits, ...) with this run's arguments on top
+    config = dataclasses.replace(
+        WorkerConfig.from_env(),
         bucket=bucket,
-        reports_bucket=os.getenv("MINIO_BUCKET_REPORTS", "codeguard-reports"),
         threshold=threshold,
         lsh_threshold=lsh_threshold,
         lsh_num_perm=lsh_num_perm,
@@ -200,6 +201,7 @@ def run_kafka_worker() -> int:
         ),
         results_topic=os.getenv("KAFKA_RESULTS_TOPIC", "forensic-results"),
         dlq_topic=os.getenv("KAFKA_DLQ_TOPIC", "dead-letter"),
+        max_poll_interval_ms=int(os.getenv("KAFKA_MAX_POLL_INTERVAL_MS", "3600000")),
     )
 
     worker_config = WorkerConfig.from_env()

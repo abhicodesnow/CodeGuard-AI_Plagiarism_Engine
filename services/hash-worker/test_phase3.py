@@ -12,6 +12,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import json
+import os
 import signal
 import threading
 import time
@@ -22,6 +23,12 @@ import pytest
 from handler import WorkerConfig, handle_job_created
 from minio_client import ZipEntry
 from state import JobStatus
+
+# Redis as `docker compose up` publishes it on the host (see docker-compose.yml);
+# REDIS_HOST / REDIS_PORT point the integration tests elsewhere.
+REDIS_URL = (
+    f"redis://{os.environ.get('REDIS_HOST', 'localhost')}:{os.environ.get('REDIS_PORT', '6380')}"
+)
 
 
 # ─── Unit tests (no infra) ───────────────────────────────────────────
@@ -631,7 +638,7 @@ class TestFullKafkaFlow:
             endpoint="localhost:9000", access_key="codeguard",
             secret_key="codeguard-secret-change-in-prod", secure=False,
         )
-        state_mgr = JobStateManager(redis_url="redis://localhost:6379")
+        state_mgr = JobStateManager(redis_url=REDIS_URL)
         client = HashWorkerKafkaClient(kafka_config)
 
         def run_worker() -> None:
@@ -648,7 +655,7 @@ class TestFullKafkaFlow:
         # 4. Poll Redis until the hash stage hands off. These two files are
         #    structurally identical, so they are flagged and the job waits in
         #    AI_ANALYSIS for the ai-worker (which sets COMPLETE).
-        r = redis_lib.from_url("redis://localhost:6379", decode_responses=True)
+        r = redis_lib.from_url(REDIS_URL, decode_responses=True)
         deadline = time.time() + 15
         status = None
         status_data: dict[str, str] = {}
@@ -739,7 +746,7 @@ class TestDlqRoutingOnBadPayload:
             endpoint="localhost:9000", access_key="codeguard",
             secret_key="codeguard-secret-change-in-prod", secure=False,
         )
-        state_mgr = JobStateManager(redis_url="redis://localhost:6379")
+        state_mgr = JobStateManager(redis_url=REDIS_URL)
         client = HashWorkerKafkaClient(kafka_config)
 
         def run_worker() -> None:

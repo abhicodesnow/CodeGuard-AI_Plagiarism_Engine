@@ -129,6 +129,23 @@ export default function ReportModal({ pair, jobId, onClose }: ReportModalProps) 
                 <VerdictBadge verdict={report.verdict} size="lg" />
               </div>
 
+              {report.needs_review && (
+                <div
+                  className="rounded border border-violet-600 bg-violet-950/60 p-3 text-sm text-violet-100"
+                  data-testid="needs-review"
+                  role="alert"
+                >
+                  <p className="font-semibold">Check this pair by hand before relying on the AI verdict.</p>
+                  {report.review_reasons && report.review_reasons.length > 0 && (
+                    <ul className="mt-2 list-disc pl-5 space-y-1 text-violet-200">
+                      {report.review_reasons.map((reason, i) => (
+                        <li key={i}>{reason}</li>
+                      ))}
+                    </ul>
+                  )}
+                </div>
+              )}
+
               {inherited && (
                 <div
                   className="rounded border border-indigo-700 bg-indigo-950/60 p-3 text-sm text-indigo-200"
