@@ -4,11 +4,8 @@ Unit tests for deduplicator.py — transitive closure deduplication.
 All tests are pure-unit (no I/O, no external dependencies).
 Run with: pytest tests/unit/test_deduplicator.py -v
 """
-import sys
-import os
 
 # Add ai-worker root to path so imports work whether run from repo root or service dir
-sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", ".."))
 
 import pytest
 from deduplicator import build_synthetic_report, deduplicate_pairs

@@ -1,0 +1,116 @@
+"""JobStateManager against a mocked Redis: keys, TTLs, progress and Pub/Sub."""
+
+from __future__ import annotations
+
+import json
+from unittest.mock import MagicMock, patch
+
+from state import JOB_STATUS_TTL_SECONDS, JobStateManager, JobStatus
+
+# redis.from_url is patched in every test; nothing connects to this.
+REDIS_URL = "redis://localhost:6379"
+
+
+class TestStateKeyPattern:
+    """Key written to Redis must use HSET on ``job:{job_id}:status``."""
+
+    def test_state_key_pattern(self) -> None:
+        mock_redis = MagicMock()
+        with patch("state.redis_lib.from_url", return_value=mock_redis):
+            manager = JobStateManager(redis_url=REDIS_URL)
+            manager.update_status("test-123", JobStatus.PENDING)
+
+            mock_redis.hset.assert_called_once()
+            key_arg = mock_redis.hset.call_args[0][0]
+            assert key_arg == "job:test-123:status"
+
+
+class TestStateTTLIsSet:
+    """``expire()`` must be called with the correct TTL after every ``hset()``."""
+
+    def test_state_ttl_is_set(self) -> None:
+        mock_redis = MagicMock()
+        with patch("state.redis_lib.from_url", return_value=mock_redis):
+            manager = JobStateManager(redis_url=REDIS_URL)
+            manager.update_status("test-456", JobStatus.HASHING, progress=50, message="Computing")
+
+            mock_redis.expire.assert_called_once_with("job:test-456:status", JOB_STATUS_TTL_SECONDS)
+
+
+class TestStateProgressTracking:
+    """update_status() must include progress and message in the hash."""
+
+    def test_state_progress_tracking(self) -> None:
+        mock_redis = MagicMock()
+        with patch("state.redis_lib.from_url", return_value=mock_redis):
+            manager = JobStateManager(redis_url=REDIS_URL)
+            manager.update_status(
+                "test-prog", JobStatus.PARSING, progress=25, message="Parsing file 5 of 20",
+            )
+
+            # Check the mapping passed to hset
+            call_kwargs = mock_redis.hset.call_args
+            mapping = call_kwargs[1]["mapping"] if "mapping" in call_kwargs[1] else call_kwargs[0][1]
+            assert mapping["status"] == "PARSING"
+            assert mapping["progress"] == "25"
+            assert mapping["message"] == "Parsing file 5 of 20"
+
+
+class TestStatePubSubOnUpdate:
+    """Every update_status() call should publish to Pub/Sub."""
+
+    def test_pubsub_fires_on_update(self) -> None:
+        mock_redis = MagicMock()
+        with patch("state.redis_lib.from_url", return_value=mock_redis):
+            manager = JobStateManager(redis_url=REDIS_URL)
+            manager.update_status("test-pub", JobStatus.EXTRACTING, progress=5, message="Downloading")
+
+            mock_redis.publish.assert_called_once()
+            channel, data = mock_redis.publish.call_args[0]
+            assert channel == "job:test-pub:events"
+
+            parsed = json.loads(data)
+            assert parsed["jobId"] == "test-pub"
+            assert parsed["status"] == "EXTRACTING"
+            assert parsed["progress"] == 5
+
+
+class TestStatePublishIsJson:
+    """``publish()`` must be called with a valid JSON string payload."""
+
+    def test_state_publish_is_json(self) -> None:
+        mock_redis = MagicMock()
+        with patch("state.redis_lib.from_url", return_value=mock_redis):
+            manager = JobStateManager(redis_url=REDIS_URL)
+            payload = {"status": "COMPLETE", "jobId": "test-789"}
+            manager.publish_event("test-789", payload)
+
+            mock_redis.publish.assert_called_once()
+            channel, data = mock_redis.publish.call_args[0]
+            assert channel == "job:test-789:events"
+            parsed = json.loads(data)  # Must not raise
+            assert parsed["jobId"] == "test-789"
+
+
+class TestSetJobPairs:
+    """set_job_pairs() must store pair IDs in a Redis List."""
+
+    def test_set_job_pairs(self) -> None:
+        mock_redis = MagicMock()
+        with patch("state.redis_lib.from_url", return_value=mock_redis):
+            manager = JobStateManager(redis_url=REDIS_URL)
+            manager.set_job_pairs("test-pairs", ["pair-a", "pair-b", "pair-c"])
+
+            mock_redis.delete.assert_called_once_with("job:test-pairs:pairs")
+            mock_redis.rpush.assert_called_once_with(
+                "job:test-pairs:pairs", "pair-a", "pair-b", "pair-c",
+            )
+
+
+class TestJobStatusEnum:
+    """JobStatus must include all state machine transitions."""
+
+    def test_all_statuses_present(self) -> None:
+        expected = {"PENDING", "EXTRACTING", "PARSING", "HASHING", "COMPARING", "AI_ANALYSIS", "COMPLETE", "FAILED"}
+        actual = {s.value for s in JobStatus}
+        assert actual == expected

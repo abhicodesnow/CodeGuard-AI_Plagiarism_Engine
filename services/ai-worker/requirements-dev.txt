@@ -1,0 +1,7 @@
+# Runtime dependencies plus test and lint tools (same as pip install -e ".[dev]").
+# Keep in sync with [project.optional-dependencies] dev in pyproject.toml.
+-r requirements.txt
+pytest>=8.1.0
+pytest-asyncio>=0.23.0
+httpx>=0.27
+ruff==0.17.6

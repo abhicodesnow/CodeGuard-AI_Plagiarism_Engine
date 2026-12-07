@@ -2,10 +2,7 @@
 Unit tests for review.py — which pairs a person should check.
 Run with: pytest tests/unit/test_review.py -v
 """
-import os
-import sys
 
-sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", ".."))
 
 import pytest
 

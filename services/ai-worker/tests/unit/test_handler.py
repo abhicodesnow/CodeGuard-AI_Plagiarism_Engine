@@ -6,11 +6,8 @@ Run with: pytest tests/unit/test_handler.py -v
 """
 import asyncio
 import dataclasses
-import os
-import sys
 from unittest.mock import AsyncMock
 
-sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", ".."))
 
 import pytest
 

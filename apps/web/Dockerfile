@@ -9,14 +9,14 @@
 FROM node:20-alpine AS builder
 WORKDIR /app
 
-RUN corepack enable && corepack prepare pnpm@9.15.0 --activate
+# pnpm comes from corepack, at the version package.json pins (packageManager)
+RUN corepack enable
 
 # Dependency layer: manifests only
 COPY package.json pnpm-workspace.yaml pnpm-lock.yaml ./
 COPY apps/web/package.json ./apps/web/
 COPY shared/types/package.json ./shared/types/
-RUN pnpm install --filter "@codeguard/web..." --frozen-lockfile \
-  || pnpm install --filter "@codeguard/web..."
+RUN pnpm install --filter "@codeguard/web..." --frozen-lockfile
 
 COPY shared/types ./shared/types
 COPY apps/web ./apps/web

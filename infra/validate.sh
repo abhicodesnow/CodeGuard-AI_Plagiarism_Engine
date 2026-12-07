@@ -107,9 +107,11 @@ check "Kafka port 9093 is mapped to host" bash -c "
 # ── MinIO ─────────────────────────────────────────────────────────────────────
 header "MinIO Buckets & Lifecycle"
 
-# Run mc in the image the stack's minio-init used (MC_IMAGE) with the
-# credentials the minio container was started with (MINIO_ACCESS_KEY/SECRET_KEY)
-MC_IMAGE=$(docker inspect -f '{{.Config.Image}}' codeguard-minio-init 2>/dev/null || echo minio/mc:latest)
+# Run mc in the image the stack's minio-init used (MC_IMAGE) — or, if that
+# container is gone (`make infra-up` removes it), the MinIO server's image, which
+# has mc too — with the credentials the minio container was started with
+MC_IMAGE=$(docker inspect -f '{{.Config.Image}}' codeguard-minio-init 2>/dev/null ||
+  docker inspect -f '{{.Config.Image}}' codeguard-minio)
 minio_env() {
   docker inspect -f '{{range .Config.Env}}{{println .}}{{end}}' codeguard-minio | sed -n "s/^$1=//p"
 }
@@ -203,7 +205,7 @@ if [ "${FAIL}" -gt 0 ]; then
   exit 1
 else
   echo ""
-  echo "  All checks passed. Infra is ready for Phase 2."
+  echo "  All checks passed."
   echo ""
   exit 0
 fi

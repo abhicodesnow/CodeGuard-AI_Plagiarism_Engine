@@ -3,14 +3,11 @@ Unit tests for forensic_analyst.py (LLM call mocked) and the token bucket.
 Run with: pytest tests/unit/test_forensic_analyst.py -v
 """
 import asyncio
-import json
 import os
 import re
-import sys
 import time
-from unittest.mock import AsyncMock, Mock, patch
+from unittest.mock import AsyncMock, patch
 
-sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", ".."))
 
 import httpx
 import pytest
@@ -20,7 +17,7 @@ from openai.types.chat import ChatCompletion, ChatCompletionMessage
 from openai.types.chat.chat_completion import Choice
 
 from rate_limiter import TokenBucket, TokenBucketConfig
-from forensic_analyst import ForensicAnalyst, PairInput, ForensicReport, safe_file_name
+from forensic_analyst import ForensicAnalyst, PairInput, safe_file_name
 from handler import truncate_source
 
 # --- TokenBucket Tests ---

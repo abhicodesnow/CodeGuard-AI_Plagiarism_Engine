@@ -4,14 +4,15 @@
 FROM node:20-alpine AS builder
 WORKDIR /app
 
-RUN corepack enable && corepack prepare pnpm@9.15.0 --activate
+# pnpm comes from corepack, at the version package.json pins (packageManager)
+RUN corepack enable
 
 # Copy package manifests for dependency install layer cache
-COPY package.json pnpm-workspace.yaml pnpm-lock.yaml* ./
+COPY package.json pnpm-workspace.yaml pnpm-lock.yaml ./
 COPY apps/api-gateway/package.json ./apps/api-gateway/
 
-# Install dependencies
-RUN pnpm install --filter @codeguard/api-gateway --frozen-lockfile || pnpm install --filter @codeguard/api-gateway
+# Install dependencies exactly as locked (a stale lockfile fails the build)
+RUN pnpm install --filter @codeguard/api-gateway --frozen-lockfile
 
 # Copy source and build
 COPY apps/api-gateway/src ./apps/api-gateway/src
@@ -24,12 +25,14 @@ RUN pnpm build
 FROM node:20-alpine AS runtime
 WORKDIR /app
 
-RUN corepack enable && corepack prepare pnpm@9.15.0 --activate
+# pnpm comes from corepack, at the version package.json pins (packageManager)
+RUN corepack enable
 
-COPY package.json pnpm-workspace.yaml pnpm-lock.yaml* ./
+COPY package.json pnpm-workspace.yaml pnpm-lock.yaml ./
 COPY apps/api-gateway/package.json ./apps/api-gateway/
 
-RUN pnpm install --filter @codeguard/api-gateway --prod --frozen-lockfile || pnpm install --filter @codeguard/api-gateway --prod
+# Production dependencies only
+RUN pnpm install --filter @codeguard/api-gateway --prod --frozen-lockfile
 
 COPY --from=builder /app/apps/api-gateway/dist ./apps/api-gateway/dist
 

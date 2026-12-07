@@ -117,8 +117,9 @@ create_topic "job-lifecycle" 4 86400000
 
 # ── dead-letter ─────────────────────────────────────────────────────────────
 # Receives messages that exhausted all retry attempts.
-# Consumed by: a future DLQ monitor service (Phase 6).
-# Contains original message payload + diagnostic headers.
+# Consumed by: nothing yet (inspect it with: make kafka-consume T=dead-letter).
+# The ai-worker forwards the original message with diagnostic headers; the
+# hash-worker wraps it: {"originalPayload": base64, "error", "failedAt"}.
 #
 # Partitions = 1:
 # DLQ messages are rare operational exceptions, not high-throughput.

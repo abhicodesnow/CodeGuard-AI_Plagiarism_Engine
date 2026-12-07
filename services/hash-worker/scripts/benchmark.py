@@ -1,7 +1,8 @@
 """
-Codeguard Phase 1 Benchmark — N = 500 synthetic C++ files.
+Codeguard detection benchmark — N = 500 synthetic C++ files with planted clones.
 
-Usage: python benchmark.py [--n 500] [--threshold 0.6] [--num-perm 128]
+Usage (from services/hash-worker):
+    python scripts/benchmark.py [--n 500] [--threshold 0.6] [--num-perm 128]
 
 Tradeoff notes:
   - num_perm=128: Good balance between accuracy and speed.  Increasing to
@@ -18,11 +19,15 @@ from __future__ import annotations
 import argparse
 import random
 import string
-import time
+import sys
+from pathlib import Path
 
-from pipeline import process_batch
-from lsh_index import LSHIndex
-from comparator import compare_candidates
+# The worker's modules live one directory up (installed or not).
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from comparator import compare_candidates  # noqa: E402
+from lsh_index import LSHIndex  # noqa: E402
+from pipeline import process_batch  # noqa: E402
 
 
 def generate_cpp(seed: int, variant: int = 0) -> tuple[str, str]:
@@ -129,7 +134,7 @@ void run_{seed}() {{
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Codeguard Phase 1 Benchmark")
+    parser = argparse.ArgumentParser(description="Codeguard detection benchmark")
     parser.add_argument("--n", type=int, default=500, help="Number of files")
     parser.add_argument("--threshold", type=float, default=0.6,
                         help="Exact Jaccard threshold")
@@ -190,7 +195,7 @@ def main() -> None:
     avoided = total_possible_pairs - len(candidates)
 
     print(f"""
-    === Codeguard Phase 1 Benchmark ===
+    === Codeguard detection benchmark ===
     Files processed     : {batch.processed}
     Files skipped       : {len(batch.skipped)}
     Batch time          : {batch.elapsed_seconds:.3f}s

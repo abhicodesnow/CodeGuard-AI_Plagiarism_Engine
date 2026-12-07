@@ -12,32 +12,21 @@
 # Because of (3), the worker is async throughout. asyncio lets a single
 # process handle multiple in-flight LLM calls concurrently without threads.
 # CPU usage is near-zero — the bottleneck is always the LLM API.
+#
+# Every dependency ships a prebuilt wheel for linux/amd64 and linux/arm64
+# (confluent-kafka's wheels bundle librdkafka), so the image needs no compiler
+# and no system packages. --only-binary keeps it that way: a dependency without
+# a wheel fails the build at this step instead of attempting a source build.
 
-# ── Stage 1: Builder ──────────────────────────────────────────────────────────
-FROM python:3.11-slim AS builder
-
-WORKDIR /build
-
-# confluent-kafka requires librdkafka C library + build tools
-RUN apt-get update && apt-get install -y --no-install-recommends \
-    gcc \
-    librdkafka-dev \
-    && rm -rf /var/lib/apt/lists/*
-
-COPY services/ai-worker/requirements.txt ./
-RUN pip install --no-cache-dir --prefix=/install -r requirements.txt
-
-# ── Stage 2: Runtime ──────────────────────────────────────────────────────────
-FROM python:3.11-slim AS runtime
+FROM python:3.11-slim
 
 WORKDIR /app
 
-# Runtime-only: librdkafka shared library (no build tools)
-RUN apt-get update && apt-get install -y --no-install-recommends \
-    librdkafka1 \
-    && rm -rf /var/lib/apt/lists/*
+# Runtime dependencies only (tests and linters are in requirements-dev.txt)
+COPY services/ai-worker/requirements.txt /tmp/requirements.txt
+RUN pip install --no-cache-dir --only-binary=:all: -r /tmp/requirements.txt
 
-COPY --from=builder /install /usr/local
+# Application modules + the shared contract (imported as `schemas`)
 COPY services/ai-worker/*.py ./
 COPY shared/schemas.py ./
 

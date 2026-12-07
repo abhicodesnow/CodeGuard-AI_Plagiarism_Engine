@@ -3,6 +3,11 @@
 import { useState, useRef } from "react";
 import { useRouter } from "next/navigation";
 
+// Pairs at or above this structural similarity are flagged and sent to the LLM.
+const SIMILARITY_THRESHOLD = 0.7;
+// What the hash-worker reads from the ZIP (services/hash-worker/minio_client.py)
+const SOURCE_EXTENSIONS = [".c", ".cc", ".cpp", ".cxx", ".h", ".hpp"];
+
 export default function Home() {
   const [isUploading, setIsUploading] = useState(false);
   const fileInputRef = useRef<HTMLInputElement>(null);
@@ -28,7 +33,7 @@ export default function Home() {
         `,
         variables: {
           input: {
-            similarityThreshold: 0.7,
+            similarityThreshold: SIMILARITY_THRESHOLD,
             label: file.name,
           },
         },
@@ -107,12 +112,12 @@ export default function Home() {
             Structural Plagiarism Engine
           </h1>
           <p className="text-zinc-400 text-base md:text-lg max-w-2xl">
-            Multi-stage AST winnowing, Locality-Sensitive Hashing, and Llama / Groq
-            LLM semantic analysis.
+            AST fingerprinting with winnowing, Locality-Sensitive Hashing to find
+            candidate pairs, and an LLM review of every suspicious pair.
           </p>
         </div>
 
-        {/* Main Grid: Upload Zone + Telemetry Cards */}
+        {/* Main Grid: Upload Zone + what the scan does */}
         <div className="grid grid-cols-1 md:grid-cols-3 gap-6">
           {/* Upload Dropzone */}
           <div
@@ -157,23 +162,31 @@ export default function Home() {
             </p>
           </div>
 
-          {/* Right Column Stats */}
+          {/* Right column: what the scan does with the upload */}
           <div className="flex flex-col gap-6 justify-between">
             <div className="rounded-2xl border border-zinc-800 bg-zinc-950/80 p-6 flex flex-col justify-center">
               <span className="text-xs text-zinc-500 font-medium mb-2">
-                AST Nodes Processed
+                What to upload
               </span>
-              <span className="text-3xl font-bold text-white tracking-tight">
-                142.8k
+              <span className="text-2xl font-bold text-white tracking-tight">
+                A .zip of C/C++
+              </span>
+              <span className="text-xs text-zinc-500 mt-2">
+                {SOURCE_EXTENSIONS.join(" ")} files are compared; anything else
+                is skipped.
               </span>
             </div>
 
             <div className="rounded-2xl border border-zinc-800 bg-zinc-950/80 p-6 flex flex-col justify-center">
               <span className="text-xs text-zinc-500 font-medium mb-2">
-                Active Pipelines
+                Flagged at
               </span>
-              <span className="text-2xl font-bold text-white tracking-tight">
-                Llama / Groq
+              <span className="text-3xl font-bold text-white tracking-tight">
+                {Math.round(SIMILARITY_THRESHOLD * 100)}% similar
+              </span>
+              <span className="text-xs text-zinc-500 mt-2">
+                Structural similarity of two files&apos; AST fingerprints.
+                Flagged pairs get an LLM forensic report.
               </span>
             </div>
           </div>

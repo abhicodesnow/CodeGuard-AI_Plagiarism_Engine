@@ -167,7 +167,7 @@ def create_and_upload() -> None:
         content_type="application/zip",
     )
 
-    print(f"✓ Uploaded test ZIP to MinIO")
+    print("✓ Uploaded test ZIP to MinIO")
     print(f"  Bucket: {bucket}")
     print(f"  Object key: {object_key}")
     print(f"  Files: {len(INTEGRATION_FILES)}")

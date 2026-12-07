@@ -1,19 +1,15 @@
-# [perf] 100 files processed in 0.025s (0.2ms per file)
-# (re-run with: python test_algo.py)
-"""Comprehensive test suite for the Codeguard plagiarism-detection algorithm.
+"""Similarity of C++ sources: AST tokens → winnowed fingerprints → Jaccard.
 
-Tests cover renamed variables, restructured loops, syntax errors,
-dissimilar files, identical files, and empty input.  All tests use
-the real ast_engine + winnowing + comparator — no mocking.
+Covers renamed variables, restructured loops, syntax errors, dissimilar files,
+identical files and empty input. Uses the real ast_engine + winnowing +
+comparator, no mocks.
 """
 
 from __future__ import annotations
 
-import pytest
-
 from ast_engine import extract_tokens
-from winnowing import get_fingerprints
 from comparator import jaccard
+from winnowing import get_fingerprints
 
 
 # ─── Test data ────────────────────────────────────────────────────────
@@ -183,36 +179,3 @@ class TestEmptyFile:
         assert fingerprints == set(), (
             f"Empty file should produce empty fingerprint set, got {fingerprints}."
         )
-
-
-# ─── Performance benchmark (not a pytest test) ───────────────────────
-
-if __name__ == "__main__":
-    import time
-    import random
-    import string
-
-    def generate_cpp(seed: int) -> str:
-        """Generate a synthetic C++ file with random variable names."""
-        random.seed(seed)
-        vars_ = [
-            "".join(random.choices(string.ascii_lowercase, k=4)) for _ in range(5)
-        ]
-        return f"""
-        int main() {{
-            int {vars_[0]} = {random.randint(0, 100)};
-            for (int {vars_[1]} = 0; {vars_[1]} < {random.randint(10, 100)}; {vars_[1]}++) {{
-                {vars_[0]} += {vars_[1]};
-            }}
-            return {vars_[0]};
-        }}
-        """
-
-    files = [generate_cpp(i) for i in range(100)]
-    start = time.perf_counter()
-    fingerprints = [get_fingerprints(extract_tokens(f)) for f in files]
-    elapsed = time.perf_counter() - start
-    print(
-        f"[perf] 100 files processed in {elapsed:.3f}s "
-        f"({elapsed * 1000 / 100:.1f}ms per file)"
-    )

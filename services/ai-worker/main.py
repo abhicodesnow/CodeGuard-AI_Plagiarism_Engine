@@ -26,8 +26,12 @@ import logging
 import os
 import sys
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from dotenv import load_dotenv
+
+if TYPE_CHECKING:
+    from forensic_analyst import ForensicAnalyst
 
 logger = logging.getLogger("codeguard.ai-worker")
 
@@ -58,7 +62,7 @@ def llm_base_url() -> str | None:
     return url
 
 
-def build_analyst() -> "ForensicAnalyst":
+def build_analyst() -> ForensicAnalyst:
     from openai import AsyncOpenAI
 
     from forensic_analyst import ForensicAnalyst

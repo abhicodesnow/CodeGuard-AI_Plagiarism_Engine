@@ -4,7 +4,7 @@
 # Creates MinIO buckets and lifecycle policies.
 # Run context: inside codeguard-minio-init container, after MinIO is healthy.
 #
-# Uses the `mc` (MinIO Client) CLI — already in the minio/mc Docker image.
+# Uses the `mc` (MinIO Client) CLI, which the stack's MinIO image includes.
 
 set -eu
 

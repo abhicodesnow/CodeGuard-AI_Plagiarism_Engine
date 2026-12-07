@@ -4,42 +4,20 @@
 #   docker build -f services/hash-worker/Dockerfile .
 # (docker-compose.yml does this.)
 #
-# Multi-stage build:
-# Stage 1 (builder): install all deps including dev tools, compile C extensions
-# Stage 2 (runtime): copy only what's needed to run — no pip, no compilers
+# Every dependency, tree-sitter included, ships a prebuilt wheel for
+# linux/amd64 and linux/arm64, so the image needs no compiler and no system
+# packages. --only-binary keeps it that way: a dependency without a wheel fails
+# the build at this step instead of attempting a source build.
 
-# ── Stage 1: Builder ──────────────────────────────────────────────────────────
-FROM python:3.11-slim AS builder
-
-WORKDIR /build
-
-# Install build dependencies for C extensions (confluent-kafka, tree-sitter)
-RUN apt-get update && apt-get install -y --no-install-recommends \
-    gcc \
-    g++ \
-    librdkafka-dev \
-    && rm -rf /var/lib/apt/lists/*
-
-# Copy dependency files first — Docker layer cache optimization
-COPY services/hash-worker/requirements.txt services/hash-worker/pyproject.toml ./
-
-# Install into an isolated prefix for clean copy to runtime stage
-RUN pip install --no-cache-dir --prefix=/install -r requirements.txt
-
-# ── Stage 2: Runtime ──────────────────────────────────────────────────────────
-FROM python:3.11-slim AS runtime
+FROM python:3.11-slim
 
 WORKDIR /app
 
-# Runtime-only system dependencies (librdkafka for confluent-kafka)
-RUN apt-get update && apt-get install -y --no-install-recommends \
-    librdkafka1 \
-    && rm -rf /var/lib/apt/lists/*
+# Runtime dependencies only (tests and linters are in requirements-dev.txt)
+COPY services/hash-worker/requirements.txt /tmp/requirements.txt
+RUN pip install --no-cache-dir --only-binary=:all: -r /tmp/requirements.txt
 
-# Copy installed packages from builder stage
-COPY --from=builder /install /usr/local
-
-# Copy application source + the shared contract (imported as `schemas`)
+# Application modules + the shared contract (imported as `schemas`)
 COPY services/hash-worker/*.py ./
 COPY shared/schemas.py ./
 

@@ -2,16 +2,13 @@
 Integration test for report_store.mark_pairs_done (the Lua completion script).
 
 Needs a real Redis: REDIS_HOST / REDIS_PORT (default localhost:6380, where
-docker compose publishes it).
-Skipped when Redis is unreachable.
+docker compose publishes it). Fails, saying what to start, when it can't reach it.
 Run with: pytest tests/integration/test_progress_tracking.py -v
 """
 import json
 import os
-import sys
 import uuid
 
-sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", ".."))
 
 import pytest
 import redis
@@ -23,15 +20,18 @@ pytestmark = pytest.mark.integration
 
 @pytest.fixture
 def r(monkeypatch):
-    client = redis.Redis(
-        host=os.environ.get("REDIS_HOST", "localhost"),
-        port=int(os.environ.get("REDIS_PORT", "6380")),
-        decode_responses=True,
-    )
+    host = os.environ.get("REDIS_HOST", "localhost")
+    port = int(os.environ.get("REDIS_PORT", "6380"))
+    client = redis.Redis(host=host, port=port, decode_responses=True, socket_connect_timeout=3)
     try:
         client.ping()
-    except Exception:
-        pytest.skip("Redis not reachable")
+    except redis.RedisError as exc:
+        pytest.fail(
+            f"integration tests need Redis from the docker compose stack; can't reach "
+            f"{host}:{port} ({exc}). Start it with `make infra-up`, or run only the "
+            "unit tests: pytest tests/unit",
+            pytrace=False,
+        )
     monkeypatch.setattr(report_store, "_redis", client)
     monkeypatch.setattr(report_store, "_mark_done_script", None)
     monkeypatch.setattr(report_store, "_fail_job_script", None)

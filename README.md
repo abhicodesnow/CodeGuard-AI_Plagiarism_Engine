@@ -1,12 +1,14 @@
 # CodeGuard
 
-Distributed plagiarism detection system for C++ code submissions.
+Distributed plagiarism detection system for C/C++ code submissions.
 
-[Python 3.11] | [Node 20] | [TypeScript] | [Kafka] | [MinIO] | [Redis] | [License: MIT]
+[![CI](https://github.com/abhicodesnow/CodeGuard-AI_Plagiarism_Engine/actions/workflows/ci.yml/badge.svg)](https://github.com/abhicodesnow/CodeGuard-AI_Plagiarism_Engine/actions/workflows/ci.yml)
+
+Python 3.11 · Node 20 · TypeScript · Kafka · MinIO · Redis · [MIT license](LICENSE)
 
 ## How it works
 
-CodeGuard is a distributed plagiarism detection system that receives ZIP archives of C++ files, parses them into AST token sequences to compute MinHash fingerprints, pre-filters similarities with LSH, and verifies exact Jaccard scores. The most suspicious code pairs are then routed to an LLM for forensic obfuscation analysis before the final report is surfaced to the frontend.
+Upload a ZIP of C/C++ files and CodeGuard finds the pairs that look copied. The hash-worker parses every file with tree-sitter, turns its AST tokens into winnowed fingerprints, finds candidate pairs with MinHash LSH and scores each candidate by the exact Jaccard similarity of the two fingerprint sets. Pairs at or above the job's threshold go to the ai-worker, which asks an LLM for a forensic report on each: is it plagiarism, and which obfuscations (renamed variables, reordered code, …) were used. The web UI follows the job live, then shows the flagged pairs as a graph with their reports.
 
 ```mermaid
 graph LR
@@ -26,12 +28,15 @@ ZIP upload → api-gateway → MinIO → Kafka → hash-worker → suspicious-pa
 
 ## Prerequisites
 
-- git: `git --version`
-- node >= 20: `node --version`
-- pnpm >= 9: `pnpm --version`
-- python 3.11: `python3.11 --version`
-- docker: `docker --version`
-- docker compose v2: `docker compose version`
+To run the stack:
+
+- Docker with Compose v2: `docker compose version`
+
+To develop and run the tests, also:
+
+- Node 20 or later: `node --version`
+- pnpm 10, the version `package.json` pins: `corepack enable` installs it for you
+- Python 3.11: `python3.11 --version`
 
 ## Quick start
 
@@ -39,13 +44,14 @@ The whole stack (infra, gateway, both workers and the web UI) runs in Docker.
 
 1. Clone the repo
 ```bash
-git clone <repo-url>
+git clone https://github.com/abhicodesnow/CodeGuard-AI_Plagiarism_Engine.git
+cd CodeGuard-AI_Plagiarism_Engine
 ```
 2. Create `.env` and set `LLM_API_KEY` (any OpenAI-compatible API; see the table below). Without a key the pipeline still runs, and every report is an INCONCLUSIVE fallback.
 ```bash
 cp .env.example .env
 ```
-3. Build and start everything
+3. Build and start everything. The first build takes a few minutes longer: MinIO no longer publishes images, so compose builds the MinIO server and client from source ([infra/minio/Dockerfile](infra/minio/Dockerfile)). The "pull access denied for codeguard-minio" line just before that build is expected.
 ```bash
 docker compose up -d --build
 ```
@@ -53,7 +59,7 @@ docker compose up -d --build
 ```bash
 docker compose ps
 ```
-5. Open http://localhost:3000 and upload a ZIP of `.cpp` files. The job page shows progress, then a graph of suspicious pairs. Click an edge to open its forensic report.
+5. Open http://localhost:3000 and upload a ZIP of C/C++ files (`.c .cc .cpp .cxx .h .hpp`; anything else in the ZIP is skipped). The job page shows progress, then a graph of suspicious pairs. Click an edge to open its forensic report.
 
 For development (gateway hot reload, worker code mounted from the host):
 ```bash
@@ -75,7 +81,7 @@ Set these in `.env`; `docker compose` passes them to the services. The service h
 | LLM_REVIEW_SIMILARITY | ai-worker | 0.9 | Pairs at least this similar whose verdict isn't LIKELY_PLAGIARISM are flagged "needs review" (as are pairs whose code seems to address the AI reviewer) |
 | MINIO_ACCESS_KEY | all | codeguard | MinIO access key (also the MinIO root user) |
 | MINIO_SECRET_KEY | all | codeguard-secret-change-in-prod | MinIO secret key (also the MinIO root password) |
-| MINIO_IMAGE / MC_IMAGE | compose | minio/minio, minio/mc | Images for the `minio` and `minio-init` services |
+| MINIO_IMAGE / MC_IMAGE | compose | codeguard-minio, built from `infra/minio` | Images for the `minio` and `minio-init` services. Set both to use MinIO images you already have (`minio-init` needs one with `mc`) |
 | SUSPICIOUS_PAIR_THRESHOLD | hash-worker | 0.6 | Jaccard threshold for jobs that don't set one (the web UI sends 0.70) |
 | LSH_THRESHOLD | hash-worker | 0.5 | LSH pre-filter similarity threshold |
 | LSH_NUM_PERM | hash-worker | 128 | Number of MinHash permutations |
@@ -105,18 +111,36 @@ CodeGuard/
 ├── services/
 │   ├── hash-worker/       # AST extraction, fingerprinting, LSH comparison
 │   └── ai-worker/         # LLM forensic analysis, report storage
-├── shared/types/          # Shared TypeScript event types
-└── infra/                 # Kafka, MinIO, Redis init scripts
+├── shared/
+│   ├── schemas.py         # The event contract for the Python workers
+│   └── types/             # ...and the same contract as TypeScript types
+├── infra/                 # Kafka topics, the MinIO image and buckets, Redis config, validate.sh
+├── scripts/smoke_test.py  # Uploads a ZIP to a running stack and checks the results
+└── .github/workflows/     # CI
 ```
+
+Each worker's README covers its setup and code: [hash-worker](services/hash-worker/README.md), [ai-worker](services/ai-worker/README.md).
 
 ## Running the workers manually
 
-```bash
-# hash-worker — process a ZIP directly
-cd services/hash-worker
-python main.py --zip CodeGuard-submissions/test.zip --job-id debug-001
+Each worker runs from its own virtualenv (see its README), against the infrastructure docker compose publishes on this machine:
 
-# ai-worker — consumes the suspicious-pairs topic (no single-pair mode)
+```bash
+make infra-up    # Kafka, MinIO, Redis + topics and buckets
+export KAFKA_BROKERS=localhost:9093 MINIO_ENDPOINT=localhost:9000 REDIS_HOST=localhost REDIS_PORT=6380
+```
+
+hash-worker, once on a ZIP that's already in MinIO (no Kafka; the job ends COMPLETE with pairs but no AI reports):
+
+```bash
+cd services/hash-worker
+python scripts/create_integration_fixtures.py      # uploads codeguard-submissions/test-integration.zip
+python main.py --zip codeguard-submissions/test-integration.zip --job-id debug-001
+```
+
+ai-worker, consuming the `suspicious-pairs` topic (it has no single-pair mode). If the stack's ai-worker container is running, stop it first (`docker compose stop ai-worker`), or the two split the topic's partitions:
+
+```bash
 cd services/ai-worker
 python main.py --kafka
 ```
@@ -124,17 +148,33 @@ python main.py --kafka
 ## Running tests
 
 ```bash
-# Unit tests of every service: hash-worker, ai-worker, api-gateway, web (no infra needed)
+# Unit tests of every service: hash-worker, ai-worker, api-gateway, web (no infrastructure needed)
 make test-unit
 
-# Python integration tests against the running stack (docker compose up)
+# Python integration tests: they need Kafka, MinIO and Redis, with the topics and buckets
+make infra-up
 make test-integration
 
-# TypeScript typecheck
-pnpm typecheck
+# ruff for the workers, ESLint for the web app, tsc for the gateway and web app
+make lint
+
+# The whole stack: upload a ZIP, follow the job to COMPLETE, check its pairs and reports
+docker compose up -d --build --wait
+python3 scripts/smoke_test.py
 ```
 
-Each Python service has its own virtualenv (`services/<service>/.venv`, set up as in [services/hash-worker/README.md](services/hash-worker/README.md)); the Makefile uses it when it exists. Integration tests reach the infra through the ports docker compose publishes (Redis on 6380, Kafka on 9093, MinIO on 9000).
+Each Python service has its own virtualenv (`services/<service>/.venv`, set up as in its README); the Makefile uses it when it exists. Integration tests reach the infra through the ports docker compose publishes (Redis on 6380, Kafka on 9093, MinIO on 9000), and fail straight away, saying what to start, if they can't. Without an LLM key the smoke test still passes: it checks that every pair gets a verdict and a report, not what the verdict is.
+
+## Continuous integration
+
+GitHub Actions ([.github/workflows/ci.yml](.github/workflows/ci.yml)) runs on every push and pull request:
+
+| Job | Runs |
+|---|---|
+| hash-worker, ai-worker · lint + unit tests | `pip install -e ".[dev]"`, `ruff check .`, `pytest tests/unit` |
+| api-gateway + web | `pnpm install --frozen-lockfile`, lint, typecheck, tests, `pnpm build` |
+| Python integration tests | `make infra-up`, `make test-integration` |
+| Docker stack | `docker compose build`, `docker compose up --wait`, `infra/validate.sh`, `scripts/smoke_test.py` |
 
 ## Job state machine
 

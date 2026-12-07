@@ -1,22 +1,18 @@
-"""Phase 1 test suite for batch processing, LSH indexing, and candidate comparison.
+"""Batch processing, LSH candidate search and candidate comparison.
 
 Covers:
 - Batch processing (valid, oversized, non-UTF-8, never-raises)
 - LSH index (similar pairs, no false negatives on clones)
 - Candidate comparison (threshold filtering, deterministic pair IDs)
-
-All Phase 0 tests in test_algo.py are unmodified and must still pass.
 """
 
 from __future__ import annotations
 
-import pytest
-
 from ast_engine import extract_tokens
+from comparator import _make_pair_id, compare_candidates, jaccard
+from lsh_index import CandidatePair, LSHIndex
+from pipeline import process_batch
 from winnowing import get_fingerprints
-from pipeline import process_file, process_batch, BatchResult
-from lsh_index import LSHIndex, CandidatePair
-from comparator import jaccard, compare_candidates, SuspiciousPair, _make_pair_id
 
 
 # ─── Test data ────────────────────────────────────────────────────────

@@ -2,15 +2,16 @@
   "name": "codeguard-ai-plagiarism-engine",
   "version": "0.0.1",
   "private": true,
+  "packageManager": "pnpm@10.34.9",
   "engines": {
     "node": ">=20.0.0",
-    "pnpm": ">=9.0.0"
+    "pnpm": ">=10.0.0"
   },
   "scripts": {
     "dev": "docker compose -f docker-compose.yml -f docker-compose.dev.yml up",
-    "infra:up": "docker compose up kafka zookeeper minio redis --wait",
+    "infra:up": "docker compose up -d --wait zookeeper kafka minio redis && docker compose run --rm kafka-init && docker compose run --rm minio-init",
     "infra:down": "docker compose down -v",
-    "infra:reset": "docker compose down -v && docker compose up kafka zookeeper minio redis --wait",
+    "infra:reset": "docker compose down -v && pnpm infra:up",
     "lint": "pnpm -r lint",
     "typecheck": "pnpm -r typecheck",
     "build": "pnpm -r build"

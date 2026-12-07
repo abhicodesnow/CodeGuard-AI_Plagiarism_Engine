@@ -9,7 +9,7 @@
         worker-build hash-shell \
         api-dev api-build api-logs \
         gql-health gql-upload gql-status \
-        test-unit test-integration clean
+        test-unit test-integration lint clean
 
 # Detect Docker network name dynamically
 NETWORK := $(shell docker network ls --format '{{.Name}}' 2>/dev/null | grep codeguard-net | head -1)
@@ -30,7 +30,7 @@ help:
 	@echo "======================================================"
 	@echo ""
 	@echo "Infrastructure:"
-	@echo "  make infra-up          Start Kafka, Zookeeper, MinIO, Redis"
+	@echo "  make infra-up          Start Kafka, Zookeeper, MinIO, Redis; create topics + buckets"
 	@echo "  make infra-down        Stop and remove all containers"
 	@echo "  make infra-reset       Full teardown + restart (destroys volumes)"
 	@echo "  make infra-validate    Run full infra validation suite"
@@ -51,8 +51,8 @@ help:
 	@echo "  make redis-job J=<id>  Show job status hash for a job ID"
 	@echo ""
 	@echo "Workers:"
-	@echo "  make worker-build      Build all worker Docker images"
-	@echo "  make hash-shell        Shell into hash-worker container"
+	@echo "  make worker-build      Build the hash-worker and ai-worker images"
+	@echo "  make hash-shell        Shell in a fresh hash-worker container (stack env)"
 	@echo ""
 	@echo "API Gateway:"
 	@echo "  make api-dev           Start API gateway in dev mode (tsx watch)"
@@ -64,7 +64,8 @@ help:
 	@echo ""
 	@echo "Testing:"
 	@echo "  make test-unit         Unit tests of every service (no infra required)"
-	@echo "  make test-integration  Python integration tests (requires docker compose up)"
+	@echo "  make test-integration  Python integration tests (run make infra-up first)"
+	@echo "  make lint              ruff (workers), ESLint (web), tsc (gateway + web)"
 	@echo ""
 	@echo "Logs:"
 	@echo "  make logs-kafka        Tail Kafka logs"
@@ -75,8 +76,10 @@ help:
 # ── Infrastructure ─────────────────────────────────────────────────────────────
 
 infra-up:
-	docker compose up kafka zookeeper minio redis --wait
-	@echo "✓ Infra is up. Run 'make infra-validate' to verify."
+	docker compose up -d --wait zookeeper kafka minio redis
+	docker compose run --rm kafka-init
+	docker compose run --rm minio-init
+	@echo "✓ Infra is up (topics and buckets created). Run 'make infra-validate' to verify."
 
 infra-down:
 	docker compose --profile dev down
@@ -84,14 +87,14 @@ infra-down:
 infra-reset:
 	@echo "WARNING: This destroys all Kafka messages, MinIO objects, and Redis keys."
 	docker compose --profile dev down -v
-	docker compose up kafka zookeeper minio redis --wait
+	$(MAKE) --no-print-directory infra-up
 	@echo "✓ Infra reset complete."
 
 infra-validate:
 	@bash infra/validate.sh
 
-dev-up:
-	docker compose --profile dev up kafka zookeeper minio redis kafka-ui redis-ui --wait
+dev-up: infra-up
+	docker compose --profile dev up -d --wait kafka-ui redis-ui
 	@echo ""
 	@echo "✓ Dev stack is up."
 	@echo "  Kafka UI:  http://localhost:8080"
@@ -171,33 +174,29 @@ endif
 # ── Worker helpers ─────────────────────────────────────────────────────────────
 
 worker-build:
-	docker build services/hash-worker -t codeguard-hash-worker:dev
-	docker build services/ai-worker   -t codeguard-ai-worker:dev
+	docker compose build hash-worker ai-worker
 	@echo "✓ Worker images built."
 
 hash-shell:
-	docker run --rm -it \
-	  --network $(NETWORK) \
-	  -e KAFKA_BROKERS=kafka:9092 \
-	  -e REDIS_HOST=redis \
-	  -e MINIO_ENDPOINT=minio:9000 \
-	  -e MINIO_ACCESS_KEY=codeguard \
-	  -e MINIO_SECRET_KEY=codeguard-secret-change-in-prod \
-	  -v "$(CURDIR)/services/hash-worker:/app:ro" \
-	  codeguard-hash-worker:dev \
-	  bash
+	docker compose run --rm hash-worker bash
 
 # ── Testing ───────────────────────────────────────────────────────────────────
 
 test-unit:
-	cd services/hash-worker && $(HASH_PY) -m pytest -m "not integration" -q --tb=short
+	cd services/hash-worker && $(HASH_PY) -m pytest tests/unit -q --tb=short
 	cd services/ai-worker && $(AI_PY) -m pytest tests/unit -q --tb=short
 	pnpm --filter @codeguard/api-gateway test
 	pnpm --filter @codeguard/web test
 
 test-integration:
-	cd services/hash-worker && $(TEST_INFRA_ENV) $(HASH_PY) -m pytest -m integration -v --tb=short
+	cd services/hash-worker && $(TEST_INFRA_ENV) $(HASH_PY) -m pytest tests/integration -v --tb=short
 	cd services/ai-worker && $(TEST_INFRA_ENV) $(AI_PY) -m pytest tests/integration -v --tb=short
+
+lint:
+	cd services/hash-worker && $(HASH_PY) -m ruff check .
+	cd services/ai-worker && $(AI_PY) -m ruff check .
+	pnpm lint
+	pnpm typecheck
 
 # ── API Gateway ───────────────────────────────────────────────────────────
 

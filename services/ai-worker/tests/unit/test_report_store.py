@@ -4,11 +4,8 @@ Unit tests for report_store.py — MinIO write + Redis publish.
 All external dependencies (MinIO, Redis) are mocked.
 Run with: pytest tests/unit/test_report_store.py -v
 """
-import sys
-import os
 import json
 
-sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", ".."))
 
 import pytest
 from unittest.mock import MagicMock, patch
@@ -109,7 +106,7 @@ class TestStoreReport:
         call_args = mock_redis.hset.call_args
         assert call_args is not None
         key = call_args[0][0] if call_args[0] else call_args.kwargs.get("name", "")
-        assert "job:job-001:report:pair-abc" in str(call_args)
+        assert key == "job:job-001:report:pair-abc"
 
     @patch("report_store.get_minio")
     @patch("report_store.get_redis")

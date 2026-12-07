@@ -14,11 +14,8 @@ What they pin down:
 """
 import asyncio
 import json
-import os
-import sys
 from unittest.mock import MagicMock
 
-sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", ".."))
 
 import pytest
 from confluent_kafka import KafkaException, TopicPartition

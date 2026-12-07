@@ -158,8 +158,12 @@ services:
 
   # ── MinIO ───────────────────────────────────────────────────────────────────
   minio:
-    # Override with MINIO_IMAGE / MC_IMAGE (e.g. a mirror or a locally built image)
-    image: ${MINIO_IMAGE:-minio/minio:RELEASE.2024-06-04T19-20-08Z}
+    # MinIO no longer publishes images, so the first `up` builds server + mc from
+    # upstream source (infra/minio/Dockerfile, a few minutes; cached after that).
+    # MINIO_IMAGE / MC_IMAGE: use an image this machine already has instead.
+    image: ${MINIO_IMAGE:-codeguard-minio:RELEASE.2024-06-04T19-20-08Z}
+    build:
+      context: infra/minio
     container_name: codeguard-minio
     hostname: minio
     networks: [codeguard-net]
@@ -184,7 +188,8 @@ services:
 
   # ── MinIO Init ──────────────────────────────────────────────────────────────
   minio-init:
-    image: ${MC_IMAGE:-minio/mc:latest}
+    # The image the minio service builds (it has mc too)
+    image: ${MC_IMAGE:-codeguard-minio:RELEASE.2024-06-04T19-20-08Z}
     container_name: codeguard-minio-init
     networks: [codeguard-net]
     depends_on:
