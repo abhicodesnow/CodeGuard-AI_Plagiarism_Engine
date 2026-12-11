@@ -37,7 +37,11 @@ export const REDIS_KEYS = {
   jobStatus:  (jobId: string) => `job:${jobId}:status`,
   jobEvents:  (jobId: string) => `job:${jobId}:events`,
   jobPairs:   (jobId: string) => `job:${jobId}:pairs`,
-  /** Written by the hash-worker: fileAName, fileBName, similarityScore, ... */
+  /**
+   * Written by the hash-worker: fileAName, fileBName (submission names),
+   * similarityScore, containmentScore, sharedFingerprints, linesA/B,
+   * matchedLinesA/B, filesA/B (JSON lists), ...
+   */
   pairMeta:   (jobId: string, pairId: string) => `job:${jobId}:pair:${pairId}`,
   /** Written by the ai-worker once the report is stored: verdict, confidence, objectKey, needsReview */
   pairReport: (jobId: string, pairId: string) => `job:${jobId}:report:${pairId}`,

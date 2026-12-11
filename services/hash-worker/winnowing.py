@@ -1,94 +1,95 @@
-"""Winnowing algorithm for robust document fingerprinting.
+"""Winnowing: a small, position-aware set of fingerprints per token sequence.
 
-Produces a position-independent set of integer fingerprints from a token
-list, suitable for Jaccard similarity comparison.
+Every run of *k* consecutive tokens (a k-gram) is hashed; in each window of
+*w* consecutive k-gram hashes the smallest is kept (the rightmost one on a
+tie), each selected position once. Two sequences that share a run of at least
+``w + k - 1`` tokens are guaranteed to share a fingerprint for it, and no match
+shorter than *k* tokens is ever reported (Schleimer, Wilkerson & Aiken,
+"Winnowing: local algorithms for document fingerprinting", SIGMOD 2003).
+
+The fingerprints keep the position of their k-gram, so a match can be traced
+back to the lines it came from.
 """
 
 from __future__ import annotations
 
+import hashlib
+from collections.abc import Sequence
+from functools import lru_cache
 
-def _poly_hash(s: str, base: int = 31, mod: int = 2**61 - 1) -> int:
-    """Deterministic polynomial rolling hash.
+_MOD = (1 << 61) - 1                  # Mersenne prime
+_BASE = 0x1F3D5B79                    # odd, far from 0 and _MOD
 
-    Unlike Python's built-in ``hash()``, this function is **not**
-    randomised across processes (``PYTHONHASHSEED`` independent).
 
-    Args:
-        s: The string to hash.
-        base: Polynomial base.
-        mod: Hash modulus (Mersenne prime for good distribution).
+@lru_cache(maxsize=4096)
+def _token_value(token: str) -> int:
+    """A well-spread value in [1, _MOD) for a token type, stable across processes."""
+    digest = hashlib.blake2b(token.encode("utf-8"), digest_size=8).digest()
+    return int.from_bytes(digest, "big") % (_MOD - 1) + 1
 
-    Returns:
-        A non-negative integer hash.
-    """
+
+def kgram_hashes(tokens: Sequence[str], k: int) -> list[int]:
+    """Rolling hash of every k-gram: ``hashes[i]`` covers ``tokens[i:i + k]``."""
+    if k < 1:
+        raise ValueError(f"k must be at least 1, got {k}")
+    n = len(tokens)
+    if n < k:
+        return []
+    values = [_token_value(t) for t in tokens]
+    top = pow(_BASE, k - 1, _MOD)       # weight of the token leaving the window
+
     h = 0
-    for ch in s:
-        h = (h * base + ord(ch)) % mod
-    return h
+    for v in values[:k]:
+        h = (h * _BASE + v) % _MOD
+    hashes = [h]
+    for i in range(k, n):
+        h = ((h - values[i - k] * top) * _BASE + values[i]) % _MOD
+        hashes.append(h)
+    return hashes
 
 
-def get_fingerprints(tokens: list[str], k: int = 5, w: int = 4) -> set[int]:
-    """Compute Winnowing fingerprints from a token list.
+def winnow(hashes: Sequence[int], w: int) -> list[tuple[int, int]]:
+    """Select fingerprints from k-gram hashes: ``(hash, position)`` pairs.
 
-    Steps:
-        1. Build k-grams (sliding window of size *k*, joined by ``|``).
-        2. Hash each k-gram with :func:`_poly_hash`.
-        3. Slide a window of size *w* over the hashes.  In each window,
-           select the **minimum** hash; ties broken by **rightmost**
-           occurrence.
-        4. Deduplicate: only record a fingerprint when it is selected at
-           a **new** position.
-
-    Args:
-        tokens: List of token strings (e.g. from :func:`ast_engine.extract_tokens`).
-        k: K-gram size (number of tokens per gram).
-        w: Winnowing window size.
-
-    Returns:
-        A set of integer fingerprints.  Empty if *tokens* is too short
-        to form even one k-gram.
+    In each window of *w* hashes the minimum is selected, the rightmost one on
+    a tie; a position is recorded once even if several windows select it.
+    Positions come out in increasing order. With fewer than *w* hashes the
+    minimum of all of them is the one fingerprint.
     """
-    if not tokens or len(tokens) < k:
-        return set()
+    if w < 1:
+        raise ValueError(f"w must be at least 1, got {w}")
+    n = len(hashes)
+    if n == 0:
+        return []
+    if w == 1:
+        return [(h, i) for i, h in enumerate(hashes)]
+    if n <= w:
+        smallest = min(hashes)
+        return [(smallest, _rightmost(hashes, smallest, 0, n))]
 
-    # Step 1: build k-grams
-    kgrams: list[str] = []
-    for i in range(len(tokens) - k + 1):
-        kgrams.append("|".join(tokens[i : i + k]))
+    selected: list[tuple[int, int]] = []
+    previous = -1
+    for start in range(n - w + 1):
+        smallest = min(hashes[start:start + w])
+        pos = _rightmost(hashes, smallest, start, start + w)
+        if pos != previous:
+            selected.append((smallest, pos))
+            previous = pos
+    return selected
 
-    # Step 2: hash each k-gram
-    hashes: list[int] = [_poly_hash(gram) for gram in kgrams]
 
-    if not hashes:
-        return set()
+def _rightmost(hashes: Sequence[int], value: int, start: int, stop: int) -> int:
+    for i in range(stop - 1, start - 1, -1):
+        if hashes[i] == value:
+            return i
+    raise ValueError("value not in range")  # pragma: no cover — callers pass the min
 
-    # Step 3 & 4: winnowing — slide window, pick min (rightmost on tie)
-    fingerprints: set[int] = set()
-    prev_selected_pos: int = -1
 
-    for i in range(len(hashes) - w + 1):
-        window = hashes[i : i + w]
+def fingerprint(tokens: Sequence[str], k: int = 5, w: int = 4) -> list[tuple[int, int]]:
+    """``(hash, position)`` of every fingerprint of *tokens*, by position."""
+    return winnow(kgram_hashes(tokens, k), w)
 
-        # Find minimum value, rightmost occurrence on tie
-        min_val = window[0]
-        min_pos = i  # absolute position
-        for j in range(1, len(window)):
-            if window[j] <= min_val:
-                min_val = window[j]
-                min_pos = i + j
 
-        # Only add if this is a new selection position
-        if min_pos != prev_selected_pos:
-            fingerprints.add(min_val)
-            prev_selected_pos = min_pos
-
-    # If fewer k-grams than w, we still need to pick from what we have
-    if len(hashes) < w:
-        # Find minimum hash (rightmost on tie) across all available hashes
-        min_val = hashes[0]
-        for j in range(1, len(hashes)):
-            if hashes[j] <= min_val:
-                min_val = hashes[j]
-        fingerprints.add(min_val)
-
-    return fingerprints
+def get_fingerprints(tokens: Sequence[str], k: int = 5, w: int = 4) -> set[int]:
+    """The set of fingerprint hashes of *tokens* (positions dropped)."""
+    return {h for h, _ in fingerprint(tokens, k, w)}

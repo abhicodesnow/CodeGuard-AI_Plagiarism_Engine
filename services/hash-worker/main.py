@@ -1,13 +1,15 @@
 """Codeguard Hash Worker — Phase 2 + Phase 3 entry point.
 
 Usage:
-    python main.py --zip <bucket>/<object_key> --job-id <uuid>   # Phase 2 mode
-    python main.py --kafka                                        # Phase 3 mode
+    python main.py --zip <bucket>/<object_key> --job-id <uuid> [--base <key>]   # Phase 2 mode
+    python main.py --kafka                                                     # Phase 3 mode
 
 Phase 2 (--zip):
-    Reads a ZIP from MinIO, processes every .cpp/.h file through the
-    AST → Winnowing → LSH → Jaccard pipeline, writes results to MinIO
-    and job status to Redis, and marks the job COMPLETE (no AI stage).
+    Reads a ZIP from MinIO, groups its C/C++ files into submissions,
+    fingerprints them (tree-sitter tokens, winnowing), removes the starter
+    code (--base) and common code, scores every pair of submissions, writes
+    results to MinIO and job status to Redis, and marks the job COMPLETE (no
+    AI stage).
 
 Phase 3 (--kafka):
     Consumes JOB_CREATED events from the Kafka 'submissions' topic and runs
@@ -96,12 +98,11 @@ def run_pipeline(
     job_id: str,
     bucket: str,
     object_key: str,
-    threshold: float = 0.6,
-    lsh_threshold: float = 0.5,
-    lsh_num_perm: int = 128,
+    threshold: float | None = None,
     max_file_bytes: int = 500_000,
     minio: MinIOClient | None = None,
     state: JobStateManager | None = None,
+    base_key: str | None = None,
 ) -> list[SuspiciousPairEvent]:
     """Run the hash stage for one ZIP without Kafka (CLI mode).
 
@@ -111,6 +112,8 @@ def run_pipeline(
     State transitions published to Redis throughout:
       PENDING → EXTRACTING → PARSING → HASHING → COMPARING → COMPLETE (or FAILED)
 
+    *base_key* is the starter code, in the same bucket: a ZIP or one source file.
+
     Returns the flagged pairs, highest similarity first.
     Raises PipelineError on any failure (the job is marked FAILED first).
     """
@@ -119,14 +122,12 @@ def run_pipeline(
     if state is None:
         state = _build_state_manager()
 
-    # Env defaults (winnowing, ZIP limits, ...) with this run's arguments on top
+    # Env defaults (detection settings, ZIP limits, ...) with this run's arguments on top
+    config = WorkerConfig.from_env()
+    if threshold is None:
+        threshold = config.threshold
     config = dataclasses.replace(
-        WorkerConfig.from_env(),
-        bucket=bucket,
-        threshold=threshold,
-        lsh_threshold=lsh_threshold,
-        lsh_num_perm=lsh_num_perm,
-        max_file_bytes=max_file_bytes,
+        config, bucket=bucket, threshold=threshold, max_file_bytes=max_file_bytes,
     )
 
     logger.info(
@@ -139,7 +140,7 @@ def run_pipeline(
         minio.ensure_bucket(config.reports_bucket)
         result = run_hash_stage(
             job_id=job_id, bucket=bucket, zip_key=object_key, threshold=threshold,
-            state=state, minio=minio, config=config,
+            state=state, minio=minio, config=config, base_key=base_key,
         )
     except ValueError as e:
         # Unusable input — run_hash_stage already marked the job FAILED.
@@ -155,8 +156,8 @@ def run_pipeline(
     mark_complete_without_ai(state, result)
     for pair in result.pairs:
         logger.info(
-            "SUSPICIOUS  %s <-> %s  score=%.4f",
-            pair.fileAName, pair.fileBName, pair.similarityScore,
+            "SUSPICIOUS  %s <-> %s  similarity=%.4f  containment=%.4f",
+            pair.fileAName, pair.fileBName, pair.similarityScore, pair.containmentScore,
         )
     return result.pairs
 
@@ -299,9 +300,13 @@ def main() -> int:
         help="Unique job identifier (UUID) — required with --zip",
     )
     parser.add_argument(
+        "--base",
+        help="key of the starter code in the same bucket (a ZIP or one source file)",
+    )
+    parser.add_argument(
         "--threshold", type=float,
         default=None,
-        help="Jaccard similarity threshold (default: env SUSPICIOUS_PAIR_THRESHOLD or 0.6)",
+        help="similarity threshold (default: env SUSPICIOUS_PAIR_THRESHOLD or 0.40)",
     )
     parser.add_argument(
         "--output", choices=["json", "table"],
@@ -327,10 +332,7 @@ def main() -> int:
     bucket, object_key = zip_path.split("/", 1)
     job_id: str = args.job_id
 
-    # Config from environment
-    threshold = args.threshold or float(os.getenv("SUSPICIOUS_PAIR_THRESHOLD", "0.6"))
-    lsh_threshold = float(os.getenv("LSH_THRESHOLD", "0.5"))
-    lsh_num_perm = int(os.getenv("LSH_NUM_PERM", "128"))
+    # Config from environment (run_pipeline applies the threshold's default)
     max_file_bytes = int(os.getenv("MAX_FILE_BYTES", "500000"))
 
     # Build clients
@@ -351,12 +353,11 @@ def main() -> int:
             job_id=job_id,
             bucket=bucket,
             object_key=object_key,
-            threshold=threshold,
-            lsh_threshold=lsh_threshold,
-            lsh_num_perm=lsh_num_perm,
+            threshold=args.threshold,
             max_file_bytes=max_file_bytes,
             minio=minio,
             state=state,
+            base_key=args.base,
         )
 
         if args.output == "json":
@@ -370,10 +371,11 @@ def main() -> int:
             if not pairs:
                 print("  No suspicious pairs found.")
             else:
-                print(f"\n{'Score':>6}  {'File A':<30}  {'File B':<30}")
+                print(f"\n{'Sim.':>5}  {'Cont.':>5}  {'Submission A':<27}  {'Submission B':<27}")
                 print("-" * 70)
                 for p in sorted(pairs, key=lambda x: x.similarityScore, reverse=True):
-                    print(f"{p.similarityScore:>6.3f}  {p.fileAName:<30}  {p.fileBName:<30}")
+                    print(f"{p.similarityScore:>5.2f}  {p.containmentScore:>5.2f}  "
+                          f"{p.fileAName:<27}  {p.fileBName:<27}")
             print(f"{'=' * 70}\n")
 
         return 0

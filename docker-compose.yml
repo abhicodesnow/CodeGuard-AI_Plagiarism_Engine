@@ -280,7 +280,7 @@ services:
     restart: unless-stopped
 
   # ── Hash Worker ──────────────────────────────────────────────────────────────
-  # submissions → AST fingerprints → LSH + Jaccard → suspicious-pairs
+  # submissions → AST fingerprints → every pair of submissions scored → suspicious-pairs
   hash-worker:
     build:
       context: .
@@ -298,21 +298,29 @@ services:
         condition: service_healthy
     environment:
       <<: *infra-env
-      # Used only when a job doesn't carry its own threshold (the web UI sends 0.70)
-      SUSPICIOUS_PAIR_THRESHOLD: ${SUSPICIOUS_PAIR_THRESHOLD:-0.6}
-      MAX_FILE_BYTES: ${MAX_FILE_BYTES:-500000}
-      LSH_THRESHOLD: ${LSH_THRESHOLD:-0.5}
-      LSH_NUM_PERM: ${LSH_NUM_PERM:-128}
+      # Detection settings, chosen on the calibration benchmark
+      # (services/hash-worker/calibration; `make calibrate` after changing one).
+      # Flag pairs at least this similar, unless the job sets its own threshold
+      SUSPICIOUS_PAIR_THRESHOLD: ${SUSPICIOUS_PAIR_THRESHOLD:-0.40}
       # Fingerprints: k-gram length and winnowing window (changing them changes every score)
-      WINNOW_K: ${WINNOW_K:-5}
-      WINNOW_W: ${WINNOW_W:-4}
+      WINNOW_K: ${WINNOW_K:-12}
+      WINNOW_W: ${WINNOW_W:-6}
+      # Ignore fingerprints in more submissions than max(30% of them, 5); 0 turns it off
+      COMMON_CODE_FRACTION: ${COMMON_CODE_FRACTION:-0.3}
+      COMMON_CODE_MIN_SUBMISSIONS: ${COMMON_CODE_MIN_SUBMISSIONS:-5}
+      # Pairs sharing fewer fingerprints than this are never flagged
+      MIN_SHARED_FINGERPRINTS: ${MIN_SHARED_FINGERPRINTS:-10}
+      MAX_FILE_BYTES: ${MAX_FILE_BYTES:-500000}
+      MAX_SUBMISSIONS: ${MAX_SUBMISSIONS:-5000}
       # A job whose hash stage was cut short this many times (worker crashes) is FAILED
       MAX_JOB_ATTEMPTS: ${MAX_JOB_ATTEMPTS:-5}
-      # ZIP-bomb limits: download size, entries, decompressed C/C++ bytes, ratio
+      # ZIP-bomb limits: download size, entries, decompressed C/C++ bytes, ratio,
+      # largest ZIP inside the ZIP that is opened
       MAX_ZIP_BYTES: ${MAX_ZIP_BYTES:-1073741824}
       MAX_ZIP_ENTRIES: ${MAX_ZIP_ENTRIES:-50000}
       MAX_ZIP_SOURCE_BYTES: ${MAX_ZIP_SOURCE_BYTES:-209715200}
       MAX_ZIP_RATIO: ${MAX_ZIP_RATIO:-100}
+      MAX_NESTED_ZIP_BYTES: ${MAX_NESTED_ZIP_BYTES:-67108864}
       # Longest one job may run before Kafka gives it to another worker
       KAFKA_MAX_POLL_INTERVAL_MS: ${KAFKA_MAX_POLL_INTERVAL_MS:-3600000}
       LOG_LEVEL: ${LOG_LEVEL:-info}
@@ -346,6 +354,8 @@ services:
       LLM_MAX_CONCURRENT: ${LLM_MAX_CONCURRENT:-5}
       LLM_REQUESTS_PER_SECOND: ${LLM_REQUESTS_PER_SECOND:-5}
       LLM_MAX_SOURCE_CHARS: ${LLM_MAX_SOURCE_CHARS:-4000}
+      # Characters of each submission a report keeps for the side-by-side view
+      REPORT_SOURCE_CHARS: ${REPORT_SOURCE_CHARS:-20000}
       LLM_TEMPERATURE: ${LLM_TEMPERATURE:-0.2}
       LLM_MAX_TOKENS: ${LLM_MAX_TOKENS:-1000}
       # Pairs this similar whose verdict isn't LIKELY_PLAGIARISM are flagged for review

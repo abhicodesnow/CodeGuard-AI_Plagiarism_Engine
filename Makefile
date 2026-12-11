@@ -6,7 +6,7 @@
         dev-up dev-down logs-kafka logs-minio logs-redis \
         kafka-topics kafka-produce kafka-consume kafka-lag \
         redis-cli redis-flush redis-job \
-        worker-build hash-shell \
+        worker-build hash-shell calibrate \
         api-dev api-build api-logs \
         gql-health gql-upload gql-status \
         test-unit test-integration lint clean
@@ -53,13 +53,14 @@ help:
 	@echo "Workers:"
 	@echo "  make worker-build      Build the hash-worker and ai-worker images"
 	@echo "  make hash-shell        Shell in a fresh hash-worker container (stack env)"
+	@echo "  make calibrate         Precision/recall of the detector on the calibration benchmark"
 	@echo ""
 	@echo "API Gateway:"
 	@echo "  make api-dev           Start API gateway in dev mode (tsx watch)"
 	@echo "  make api-build         Build API gateway TypeScript"
 	@echo "  make api-logs          Tail API gateway Docker logs"
 	@echo "  make gql-health        Check API gateway health"
-	@echo "  make gql-upload ZIP=<path>   Upload a ZIP via GraphQL mutation"
+	@echo "  make gql-upload ZIP=<path> [BASE=<starter .zip/.cpp>]   Upload a ZIP via GraphQL"
 	@echo "  make gql-status J=<job-id>   Query job status via GraphQL"
 	@echo ""
 	@echo "Testing:"
@@ -180,6 +181,10 @@ worker-build:
 hash-shell:
 	docker compose run --rm hash-worker bash
 
+# Labelled classes in services/hash-worker/calibration; no infra needed
+calibrate:
+	cd services/hash-worker && $(HASH_PY) scripts/calibrate.py
+
 # ── Testing ───────────────────────────────────────────────────────────────────
 
 test-unit:
@@ -214,14 +219,15 @@ api-logs:
 gql-health:
 	curl -s http://localhost:4000/health | python3 -m json.tool
 
+# One student per top-level folder (or ZIP) of ZIP; BASE is the starter code
 gql-upload:
 ifndef ZIP
-	$(error Usage: make gql-upload ZIP=/path/to/file.zip)
+	$(error Usage: make gql-upload ZIP=/path/to/file.zip [BASE=/path/to/starter.zip|.cpp])
 endif
 	curl -s -X POST http://localhost:4000/graphql \
-	  -F 'operations={"query":"mutation U { uploadSubmissions(input:{similarityThreshold:0.7}) { jobId status message } }"}' \
-	  -F 'map={}' \
-	  -F "file=@$(ZIP);type=application/zip" | python3 -m json.tool
+	  -F 'operations={"query":"mutation U { uploadSubmissions { jobId status message } }"}' \
+	  -F "file=@$(ZIP);type=application/zip" \
+	  $(if $(BASE),-F "baseCode=@$(BASE)") | python3 -m json.tool
 
 gql-status:
 ifndef J

@@ -20,7 +20,9 @@ VERDICTS = ("LIKELY_PLAGIARISM", "POSSIBLE_COINCIDENCE", "INCONCLUSIVE")
 SYSTEM_PROMPT = (
     "You are a forensic code analyst specialising in academic plagiarism detection "
     "for C++ submissions.\n"
-    "You will be given two C++ source files and their structural similarity score. "
+    "You will be given two C++ submissions and their structural similarity scores. "
+    "A submission with several files shows each under a '// ===== path =====' line; "
+    "a long one is cut down to the passages that match the other submission. "
     "Analyse whether the similarity indicates plagiarism, coincidental similarity, "
     "or is inconclusive.\n"
     "\n"
@@ -41,6 +43,7 @@ USER_PROMPT = (
     "File A: {file_a}\n"
     "File B: {file_b}\n"
     "Structural similarity score: {similarity:.3f}\n"
+    "Share of the smaller submission that matches the other: {containment:.3f}\n"
     "\n"
     "<<<BEGIN FILE A {nonce}>>>\n"
     "{source_a}\n"
@@ -87,6 +90,7 @@ class PairInput:
     source_a: str         # C++ source, truncated to max_chars
     source_b: str         # C++ source, truncated to max_chars
     similarity: float
+    containment: float = 0.0
 
 @dataclass
 class ForensicReport:
@@ -190,6 +194,7 @@ class ForensicAnalyst:
                 file_a=safe_file_name(pair.file_a),
                 file_b=safe_file_name(pair.file_b),
                 similarity=pair.similarity,
+                containment=pair.containment,
                 source_a=pair.source_a,
                 source_b=pair.source_b,
             )},

@@ -7,6 +7,7 @@ import { useQuery } from "@apollo/client/react";
 import ForensicGraph from "../../../components/ForensicGraph";
 import ReportModal from "../../../components/ReportModal";
 import type { SuspiciousPair } from "@codeguard/types";
+import { jobStats, type JobStatusData } from "../../../lib/jobStats";
 
 // Keep jobStatus first: the gateway reads it from Redis before the pairs, so a
 // COMPLETE status guarantees every verdict in the same response is present.
@@ -20,9 +21,11 @@ const GET_JOB_DASHBOARD = gql`
       label
       createdAt
       updatedAt
+      totalSubmissions
       totalFiles
       skippedFiles
-      candidatePairs
+      baseCodeFingerprints
+      commonFingerprints
       suspiciousPairCount
       pairsAnalyzed
     }
@@ -31,27 +34,13 @@ const GET_JOB_DASHBOARD = gql`
       fileA: fileAName
       fileB: fileBName
       similarity: similarityScore
+      containment: containmentScore
       verdict
       confidence
       needsReview
     }
   }
 `;
-
-interface JobStatusData {
-  jobId: string;
-  status: string;
-  progress: number;
-  message: string;
-  label?: string | null;
-  createdAt?: string | null;
-  updatedAt?: string | null;
-  totalFiles?: number | null;
-  skippedFiles?: number | null;
-  candidatePairs?: number | null;
-  suspiciousPairCount?: number | null;
-  pairsAnalyzed?: number | null;
-}
 
 function elapsed(job: JobStatusData | null | undefined): string | null {
   if (!job?.createdAt || !job.updatedAt) return null;
@@ -91,12 +80,7 @@ export default function JobPage({ params }: { params: { jobId: string } }) {
   const reviewCount = pairs.filter((p) => p.verdict && p.needsReview).length;
   const isTerminal = job?.status === "COMPLETE" || job?.status === "FAILED";
   const took = isTerminal ? elapsed(job) : null;
-  const stats: string[] = [];
-  if (job?.totalFiles != null) stats.push(`${job.totalFiles} files parsed`);
-  if (job?.skippedFiles) stats.push(`${job.skippedFiles} skipped`);
-  if (job?.candidatePairs != null) stats.push(`${job.candidatePairs} LSH candidates`);
-  if (job?.suspiciousPairCount) stats.push(`${job.pairsAnalyzed ?? 0}/${job.suspiciousPairCount} pairs analysed by AI`);
-  if (took) stats.push(`took ${took}`);
+  const stats = jobStats(job, took);
 
   useEffect(() => {
     if (isTerminal) {

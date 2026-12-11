@@ -107,6 +107,42 @@ class TestSetJobPairs:
             )
 
 
+class TestStorePairs:
+    """store_pairs() writes what the API gateway reads for each pair."""
+
+    def test_pair_hashes_and_order(self) -> None:
+        mock_redis = MagicMock()
+        pipe = mock_redis.pipeline.return_value
+        pairs = [
+            {"pairId": "p-low", "fileAName": "a", "fileBName": "c", "similarityScore": 0.45},
+            {"pairId": "p-high", "fileAName": "a", "fileBName": "b", "similarityScore": 0.97,
+             "containmentScore": 0.98, "sharedFingerprints": 83, "fingerprintSizeA": 85,
+             "fingerprintSizeB": 86, "linesA": 87, "linesB": 48, "matchedLinesA": 76,
+             "matchedLinesB": 39, "filesA": ["main.cpp", "main_old.cpp"],
+             "filesB": ["main.cpp", "stats.h"], "matches": [{"startA": 1}]},
+        ]
+        with patch("state.redis_lib.from_url", return_value=mock_redis):
+            JobStateManager(redis_url=REDIS_URL).store_pairs("job-9", pairs)
+
+        hashes = {c.args[0]: c.kwargs["mapping"] for c in pipe.hset.call_args_list}
+        high = hashes["job:job-9:pair:p-high"]
+        assert high == {
+            "pairId": "p-high", "fileAName": "a", "fileBName": "b",
+            "similarityScore": "0.97", "containmentScore": "0.98",
+            "sharedFingerprints": "83", "fingerprintSizeA": "85", "fingerprintSizeB": "86",
+            "linesA": "87", "linesB": "48", "matchedLinesA": "76", "matchedLinesB": "39",
+            "filesA": '["main.cpp", "main_old.cpp"]', "filesB": '["main.cpp", "stats.h"]',
+        }
+        low = hashes["job:job-9:pair:p-low"]
+        assert (low["containmentScore"], low["filesA"]) == ("0.0", "[]")
+        # Highest similarity first, and an earlier run's fields are cleared first
+        pipe.rpush.assert_called_once_with("job:job-9:pairs", "p-high", "p-low")
+        deleted = [c.args for c in pipe.delete.call_args_list]
+        assert ("job:job-9:pairs", "job:job-9:ai_done") in deleted
+        assert ("job:job-9:pair:p-high",) in deleted
+        pipe.execute.assert_called_once()
+
+
 class TestJobStatusEnum:
     """JobStatus must include all state machine transitions."""
 

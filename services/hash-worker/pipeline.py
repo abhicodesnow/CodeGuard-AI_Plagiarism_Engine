@@ -1,138 +1,222 @@
-"""End-to-end pipeline: source → tokens → fingerprints.
+"""The detection pipeline, from source files to flagged pairs.
 
-Wires :mod:`ast_engine`, :mod:`winnowing`, and :mod:`comparator` into a
-single callable for use in Phase 1 worker integration.
+    files → submissions (submissions.group_paths) → tokens → fingerprints
+          → starter-code and common-code filters → exact pair scores
+          → flagged pairs, with their matching passages
+
+No I/O: the handler feeds it the files of a ZIP, scripts/calibrate.py the
+files of the calibration corpus.
 """
 
 from __future__ import annotations
 
-import sys
+import logging
 import time
-from dataclasses import dataclass
-from typing import Callable
+from collections.abc import Mapping
+from dataclasses import dataclass, field
 
-from ast_engine import extract_tokens_with_errors
-from winnowing import get_fingerprints
+import numpy as np
+
+from comparator import (
+    FilterStats,
+    Match,
+    PairScores,
+    covered_lines,
+    filter_fingerprints,
+    find_matches,
+    score_pairs,
+)
+from submissions import Submission, build_submission, fingerprint_files, group_paths
+
+logger = logging.getLogger(__name__)
+
+# Similarity threshold for jobs that don't set one. Chosen on the calibration
+# corpus (calibration/README.md): no independent pair there reaches it, in its
+# classes or in smaller ones cut from them.
+DEFAULT_THRESHOLD = 0.40
+
+
+@dataclass(frozen=True)
+class DetectionParams:
+    """How submissions are compared. The defaults come from the calibration
+    benchmark (calibration/README.md); the threshold is set per job."""
+
+    k: int = 12                       # tokens per k-gram
+    w: int = 6                        # winnowing window (k-grams)
+    common_fraction: float = 0.3      # see comparator.common_limit; 0 turns the filter off
+    common_minimum: int = 5           # see comparator.common_limit
+    min_shared: int = 10              # fewer shared fingerprints than this never flags a pair
+
+    def __post_init__(self) -> None:
+        if self.k < 1 or self.w < 1:
+            raise ValueError(f"k and w must be at least 1 (got k={self.k}, w={self.w})")
+        if not 0.0 <= self.common_fraction <= 1.0:
+            raise ValueError(f"common_fraction must be in [0, 1], got {self.common_fraction}")
+        if self.common_minimum < 2:
+            raise ValueError(f"common_minimum must be at least 2, got {self.common_minimum}")
+        if self.min_shared < 1:
+            raise ValueError(f"min_shared must be at least 1, got {self.min_shared}")
+
+    @property
+    def max_gap(self) -> int:
+        """Largest step, in tokens, between two fingerprints of one match."""
+        return 3 * (self.k + self.w)
 
 
 @dataclass
-class ParseResult:
-    """Result of processing a single source file through the full pipeline."""
+class Analysis:
+    """Every submission of a job, compared with every other."""
 
-    tokens: list[str]
-    fingerprints: set[int]
-    token_count: int
-    fingerprint_count: int
-    had_errors: bool  # True if any ERROR nodes were encountered
+    submissions: list[Submission]
+    sets: list[set[int]]              # each submission's fingerprints after filtering
+    scores: PairScores
+    filters: FilterStats
+    skipped: list[str]                # "path: reason"
+    files_parsed: int
+    params: DetectionParams
+    elapsed_seconds: float = 0.0
 
-
-def process_file(source_code: str, k: int = 5, w: int = 4) -> ParseResult:
-    """Full pipeline: source → tokens → fingerprints.
-
-    Args:
-        source_code: Raw C++ source code as a string.
-        k: K-gram size for winnowing.
-        w: Window size for winnowing.
-
-    Returns:
-        A :class:`ParseResult` containing tokens, fingerprints, counts,
-        and whether any parse errors were encountered.
-    """
-    tokens, had_errors = extract_tokens_with_errors(source_code)
-    fingerprints = get_fingerprints(tokens, k=k, w=w)
-
-    return ParseResult(
-        tokens=tokens,
-        fingerprints=fingerprints,
-        token_count=len(tokens),
-        fingerprint_count=len(fingerprints),
-        had_errors=had_errors,
-    )
+    @property
+    def total_pairs(self) -> int:
+        n = len(self.submissions)
+        return n * (n - 1) // 2
 
 
 @dataclass
-class BatchResult:
-    """Result of batch-processing multiple source files."""
+class FlaggedPair:
+    a: Submission
+    b: Submission
+    similarity: float                 # 2|A∩B| / (|A|+|B|): what the threshold applies to
+    containment: float                # |A∩B| / min(|A|, |B|)
+    shared: int                       # fingerprints the two share (after filtering)
+    size_a: int                       # fingerprints of each (after filtering)
+    size_b: int
+    matches: list[Match] = field(default_factory=list)
 
-    total_files: int
-    processed: int
-    skipped: list[str]                          # filenames skipped
-    fingerprints: dict[str, set[int]]           # filename → fingerprint set
-    parse_results: dict[str, ParseResult]       # filename → full ParseResult
-    elapsed_seconds: float
+    @property
+    def matched_lines_a(self) -> int:
+        return covered_lines([(m.a_start, m.a_end) for m in self.matches])
+
+    @property
+    def matched_lines_b(self) -> int:
+        return covered_lines([(m.b_start, m.b_end) for m in self.matches])
 
 
-def process_batch(
-    files: dict[str, str],
-    k: int = 5,
-    w: int = 4,
+def build_submissions(
+    files: Mapping[str, str],
+    *,
+    k: int,
+    w: int,
     max_bytes: int = 500_000,
-    on_progress: Callable[[str], None] | None = None,
-) -> BatchResult:
-    """Process a batch of C++ source files through the full pipeline.
+) -> tuple[list[Submission], list[str], int]:
+    """Group files into submissions and fingerprint them.
 
-    - Skips files whose byte length exceeds *max_bytes* (logs a warning).
-    - Skips files with non-UTF-8 content (logs a warning).
-    - Calls *on_progress(filename)* after each file if provided.
-    - Never raises — all errors are caught and the file is added to *skipped*.
-
-    Args:
-        files: Mapping of filename → source code string.
-        k: K-gram size for winnowing.
-        w: Window size for winnowing.
-        max_bytes: Maximum allowed byte length per file.
-        on_progress: Optional callback invoked after each successfully processed file.
-
-    Returns:
-        A :class:`BatchResult` with aggregated results.
+    Returns ``(submissions, skipped, files parsed)``. A file is skipped (with
+    the reason) if it is larger than *max_bytes* or not valid text; a
+    submission none of whose files is usable is left out.
     """
+    submissions: list[Submission] = []
     skipped: list[str] = []
-    fingerprints: dict[str, set[int]] = {}
-    parse_results: dict[str, ParseResult] = {}
-    processed = 0
-
-    start = time.perf_counter()
-
-    for filename, source_code in files.items():
-        try:
-            # Check byte size
-            raw_bytes = source_code.encode("utf-8")
-            if len(raw_bytes) > max_bytes:
-                print(
-                    f"[pipeline] SKIP {filename}: exceeds {max_bytes} bytes",
-                    file=sys.stderr,
-                )
-                skipped.append(filename)
+    parsed = 0
+    for name, members in group_paths(files).items():
+        usable: dict[str, str] = {}
+        for path, inner in members.items():
+            try:
+                size = len(files[path].encode("utf-8"))
+            except UnicodeEncodeError:
+                skipped.append(f"{path}: not valid text")
                 continue
-        except (UnicodeEncodeError, UnicodeDecodeError, AttributeError) as exc:
-            print(
-                f"[pipeline] SKIP {filename}: encoding error — {exc}",
-                file=sys.stderr,
-            )
-            skipped.append(filename)
+            if size > max_bytes:
+                skipped.append(f"{path}: larger than {max_bytes} bytes")
+                continue
+            usable[inner] = files[path]
+        if not usable:
             continue
-
         try:
-            result = process_file(source_code, k=k, w=w)
-            parse_results[filename] = result
-            fingerprints[filename] = result.fingerprints
-            processed += 1
-            if on_progress is not None:
-                on_progress(filename)
-        except Exception as exc:  # noqa: BLE001
-            print(
-                f"[pipeline] SKIP {filename}: processing error — {exc}",
-                file=sys.stderr,
-            )
-            skipped.append(filename)
+            submissions.append(build_submission(name, usable, k=k, w=w))
+        except Exception as exc:  # noqa: BLE001 — one bad submission must not sink the job
+            logger.warning("SKIP submission %s: %s: %s", name, type(exc).__name__, exc)
+            skipped.extend(f"{path}: could not be parsed ({exc})" for path in members)
+            continue
+        parsed += len(usable)
+    return submissions, skipped, parsed
 
-    elapsed = time.perf_counter() - start
 
-    return BatchResult(
-        total_files=len(files),
-        processed=processed,
-        skipped=skipped,
-        fingerprints=fingerprints,
-        parse_results=parse_results,
-        elapsed_seconds=elapsed,
+def compare_submissions(
+    submissions: list[Submission],
+    *,
+    params: DetectionParams,
+    base_files: Mapping[str, str] | None = None,
+    skipped: list[str] | None = None,
+    files_parsed: int = 0,
+) -> Analysis:
+    """Filter the submissions' fingerprints and score every pair of them.
+
+    *base_files* is the starter code: its fingerprints are removed from
+    every submission. *skipped* and *files_parsed* are carried into the result.
+    """
+    started = time.perf_counter()
+    base = fingerprint_files(base_files, k=params.k, w=params.w) if base_files else None
+    sets, stats = filter_fingerprints(
+        [s.fingerprint_set() for s in submissions],
+        base=base,
+        common_fraction=params.common_fraction,
+        common_minimum=params.common_minimum,
     )
+    scores = score_pairs(sets)
+    return Analysis(
+        submissions=submissions,
+        sets=sets,
+        scores=scores,
+        filters=stats,
+        skipped=list(skipped or []),
+        files_parsed=files_parsed,
+        params=params,
+        elapsed_seconds=time.perf_counter() - started,
+    )
+
+
+def analyze(
+    files: Mapping[str, str],
+    *,
+    params: DetectionParams,
+    base_files: Mapping[str, str] | None = None,
+    max_bytes: int = 500_000,
+) -> Analysis:
+    """Group, fingerprint and score every pair of submissions in *files*."""
+    started = time.perf_counter()
+    submissions, skipped, parsed = build_submissions(
+        files, k=params.k, w=params.w, max_bytes=max_bytes,
+    )
+    analysis = compare_submissions(
+        submissions, params=params, base_files=base_files, skipped=skipped, files_parsed=parsed,
+    )
+    analysis.elapsed_seconds = time.perf_counter() - started
+    return analysis
+
+
+def flag_pairs(analysis: Analysis, threshold: float) -> list[FlaggedPair]:
+    """Pairs whose similarity reaches *threshold* and that share at least
+    ``params.min_shared`` fingerprints, most similar first, with their matches."""
+    params = analysis.params
+    scores = analysis.scores
+    similarity, containment = scores.similarity, scores.containment
+    keep = np.flatnonzero((similarity >= threshold) & (scores.shared >= params.min_shared))
+
+    flagged: list[FlaggedPair] = []
+    for p in keep:
+        i, j = int(scores.a[p]), int(scores.b[p])
+        sub_a, sub_b = analysis.submissions[i], analysis.submissions[j]
+        shared = analysis.sets[i] & analysis.sets[j]
+        flagged.append(FlaggedPair(
+            a=sub_a,
+            b=sub_b,
+            similarity=float(similarity[p]),
+            containment=float(containment[p]),
+            shared=int(scores.shared[p]),
+            size_a=len(analysis.sets[i]),
+            size_b=len(analysis.sets[j]),
+            matches=find_matches(sub_a, sub_b, shared, max_gap=params.max_gap),
+        ))
+    flagged.sort(key=lambda f: (-f.similarity, -f.shared, f.a.name, f.b.name))
+    return flagged

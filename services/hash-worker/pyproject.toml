@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "codeguard-hash-worker"
 version = "0.1.0"
-description = "Codeguard hash worker: C++ AST parsing, Winnowing fingerprinting, pairwise similarity"
+description = "Codeguard hash worker: C++ AST parsing, Winnowing fingerprinting, exact pairwise similarity of submissions"
 requires-python = ">=3.11"
 
 # Keep in sync with requirements.txt (tests/unit/test_packaging.py checks it)
@@ -23,8 +23,9 @@ dependencies = [
     # Redis client (job state, pair records, pub/sub)
     "redis==5.0.4",
 
-    # MinHash + LSH pre-filter (reduces O(N²) to O(N log N))
-    "datasketch==1.6.5",
+    # Exact pairwise scoring: a sparse submissions × fingerprints matrix
+    "numpy==2.4.6",
+    "scipy==1.17.1",
 
     # .env loading for local runs
     "python-dotenv==1.0.1",
@@ -46,17 +47,17 @@ py-modules = [
     "comparator",
     "handler",
     "kafka_client",
-    "lsh_index",
     "main",
     "minio_client",
     "pipeline",
     "state",
+    "submissions",
     "winnowing",
 ]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
-pythonpath = ["."]
+pythonpath = [".", "tests"]
 asyncio_mode = "auto"
 markers = [
     "integration: needs the infrastructure from docker compose (MinIO, Redis, Kafka)",

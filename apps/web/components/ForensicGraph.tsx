@@ -29,10 +29,11 @@ const VERDICT_COLORS: Record<Verdict, string> = {
 /** Pairs a person should check before trusting the AI verdict */
 export const REVIEW_COLOR = '#a855f7'; // violet
 
+// Pairs are flagged from 0.40 similarity (the hash-worker's calibrated default)
 const getSimilarityColor = (similarity: number) => {
-  if (similarity >= 0.85) return '#ef4444'; // red
-  if (similarity >= 0.70) return '#f59e0b'; // amber
-  if (similarity >= 0.60) return '#eab308'; // yellow
+  if (similarity >= 0.80) return '#ef4444'; // red
+  if (similarity >= 0.60) return '#f59e0b'; // amber
+  if (similarity >= 0.40) return '#eab308'; // yellow
   return '#94a3b8'; // default slate-400
 };
 
@@ -58,11 +59,11 @@ const MAX_ROW_WIDTH = 1500;
 type Point = { x: number; y: number };
 
 /**
- * Top-left node positions. Files connected by flagged pairs form a group; each
- * group gets its own circle (a pair sits side by side), so an edge never runs
- * through another file of its group and edge labels don't stack. The number of
- * slots on a circle is odd: no two files are diametrically opposite, so no two
- * edges share a midpoint (where React Flow puts the label).
+ * Top-left node positions. Submissions connected by flagged pairs form a group;
+ * each group gets its own circle (a pair sits side by side), so an edge never
+ * runs through another submission of its group and edge labels don't stack.
+ * The number of slots on a circle is odd: no two submissions are diametrically
+ * opposite, so no two edges share a midpoint (where React Flow puts the label).
  */
 export function layoutNodes(pairs: Pick<SuspiciousPair, 'fileA' | 'fileB'>[]): Map<string, Point> {
   const parent = new Map<string, string>();

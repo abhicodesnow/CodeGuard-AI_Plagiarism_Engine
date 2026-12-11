@@ -8,6 +8,13 @@ marks the job COMPLETE once every pair has one. Without an LLM key it still runs
 and stores INCONCLUSIVE fallback reports. The LLM settings are in the root
 README's environment table.
 
+A pair is two students' submissions, each one document of all its files (see
+the hash-worker README). When a submission is longer than `LLM_MAX_SOURCE_CHARS`,
+the LLM is shown the passages the hash-worker matched, with a few lines around
+each, rather than just the start. The report stores the hash-worker's findings
+(similarity, containment, the matching line ranges) with both documents, which
+the web UI shows side by side.
+
 ## Local setup
 
 Python 3.11, with its own virtualenv in `.venv` (where the repo's Makefile looks):

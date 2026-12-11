@@ -41,9 +41,10 @@ create_bucket() {
 # ── codeguard-submissions ────────────────────────────────────────────────────────
 # Stores: raw ZIP files uploaded by instructors, and the hash stage's summary
 # Path patterns:
-#   submissions/{jobId}.zip   ← uploaded ZIP
-#   results/{jobId}.json      ← hash-stage summary (files, LSH candidates, pairs)
-# Lifecycle: both expire after 30 days (ZIPs are large; the reports are what matter)
+#   submissions/{jobId}.zip          ← uploaded ZIP
+#   submissions/{jobId}-base{ext}    ← its starter code, when uploaded (.zip or one C/C++ file)
+#   results/{jobId}.json             ← hash-stage summary (submissions, filters, pairs)
+# Lifecycle: all expire after 30 days (ZIPs are large; the reports are what matter)
 create_bucket "codeguard-submissions"
 
 cat > /tmp/submissions-lifecycle.json << 'LIFECYCLE_EOF'

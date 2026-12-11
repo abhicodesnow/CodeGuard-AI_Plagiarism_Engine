@@ -17,23 +17,34 @@ export interface JobStatusRecord {
   updated_at: string;
   created_at?: string;
   // Set along the way by the workers (absent until then)
-  label?:           string;
-  total_files?:     string;
-  skipped_files?:   string;
-  candidate_pairs?: string;
-  pairs_total?:     string;
-  pairs_done?:      string;
+  label?:               string;
+  total_files?:         string;
+  total_submissions?:   string;
+  skipped_files?:       string;
+  /** Only when starter code was uploaded */
+  base_fingerprints?:   string;
+  common_fingerprints?: string;
+  pairs_total?:         string;
+  pairs_done?:          string;
 }
 
 export interface JobPairRecord {
-  pairId:          string;
-  fileAName:       string | null;
-  fileBName:       string | null;
-  similarityScore: number | null;
-  verdict:         string | null;
-  confidence:      number | null;
-  reportKey:       string | null;
-  needsReview:     boolean;
+  pairId:             string;
+  fileAName:          string | null;
+  fileBName:          string | null;
+  similarityScore:    number | null;
+  containmentScore:   number | null;
+  sharedFingerprints: number | null;
+  filesA:             string[];
+  filesB:             string[];
+  linesA:             number | null;
+  linesB:             number | null;
+  matchedLinesA:      number | null;
+  matchedLinesB:      number | null;
+  verdict:            string | null;
+  confidence:         number | null;
+  reportKey:          string | null;
+  needsReview:        boolean;
 }
 
 export async function initJobStatus(
@@ -106,8 +117,19 @@ function toNumber(value: string | undefined): number | null {
   return Number.isFinite(n) ? n : null;
 }
 
+/** A JSON list of strings as the hash-worker stores it (filesA/filesB); [] if it is anything else. */
+export function toStringList(value: string | undefined): string[] {
+  if (!value) return [];
+  try {
+    const parsed: unknown = JSON.parse(value);
+    return Array.isArray(parsed) ? parsed.filter((v): v is string => typeof v === 'string') : [];
+  } catch {
+    return [];
+  }
+}
+
 /**
- * All suspicious pairs of a job with file names, score and — once the
+ * All suspicious pairs of a job with submission names, scores and — once the
  * ai-worker has stored the report — verdict and confidence.
  * One pipelined round trip; ordered by similarity (highest first), the order
  * the hash-worker wrote the pair list in.
@@ -131,13 +153,21 @@ export async function getJobPairDetails(jobId: string): Promise<JobPairRecord[]>
     const r = (reportErr ? {} : report ?? {}) as Record<string, string>;
     return {
       pairId,
-      fileAName:       m.fileAName ?? null,
-      fileBName:       m.fileBName ?? null,
-      similarityScore: toNumber(m.similarityScore),
-      verdict:         r.verdict ?? null,
-      confidence:      toNumber(r.confidence),
-      reportKey:       r.objectKey ?? null,
-      needsReview:     r.needsReview === '1',
+      fileAName:          m.fileAName ?? null,
+      fileBName:          m.fileBName ?? null,
+      similarityScore:    toNumber(m.similarityScore),
+      containmentScore:   toNumber(m.containmentScore),
+      sharedFingerprints: toNumber(m.sharedFingerprints),
+      filesA:             toStringList(m.filesA),
+      filesB:             toStringList(m.filesB),
+      linesA:             toNumber(m.linesA),
+      linesB:             toNumber(m.linesB),
+      matchedLinesA:      toNumber(m.matchedLinesA),
+      matchedLinesB:      toNumber(m.matchedLinesB),
+      verdict:            r.verdict ?? null,
+      confidence:         toNumber(r.confidence),
+      reportKey:          r.objectKey ?? null,
+      needsReview:        r.needsReview === '1',
     };
   });
 }

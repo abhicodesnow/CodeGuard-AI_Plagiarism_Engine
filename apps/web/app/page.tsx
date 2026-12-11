@@ -3,15 +3,24 @@
 import { useState, useRef } from "react";
 import { useRouter } from "next/navigation";
 
-// Pairs at or above this structural similarity are flagged and sent to the LLM.
-const SIMILARITY_THRESHOLD = 0.7;
 // What the hash-worker reads from the ZIP (services/hash-worker/minio_client.py)
 const SOURCE_EXTENSIONS = [".c", ".cc", ".cpp", ".cxx", ".h", ".hpp"];
+// Starter code: a ZIP or one source file (apps/api-gateway/src/storage/upload.handler.ts)
+const STARTER_ACCEPT = [".zip", ...SOURCE_EXTENSIONS].join(",");
 
 export default function Home() {
   const [isUploading, setIsUploading] = useState(false);
+  const [starterFile, setStarterFile] = useState<File | null>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const starterInputRef = useRef<HTMLInputElement>(null);
   const router = useRouter();
+
+  const clearStarter = () => {
+    setStarterFile(null);
+    if (starterInputRef.current) {
+      starterInputRef.current.value = "";
+    }
+  };
 
   const uploadFile = async (file: File) => {
     setIsUploading(true);
@@ -31,17 +40,21 @@ export default function Home() {
             }
           }
         `,
+        // No similarityThreshold: the hash-worker's default is calibrated
+        // (services/hash-worker/calibration)
         variables: {
           input: {
-            similarityThreshold: SIMILARITY_THRESHOLD,
             label: file.name,
           },
         },
       })
     );
 
-    // 2. Attach the ZIP archive ('file' field)
+    // 2. Attach the ZIP archive ('file' field) and the starter code ('baseCode')
     formData.append("file", file);
+    if (starterFile) {
+      formData.append("baseCode", starterFile);
+    }
 
     const uploadUrl =
       process.env.NEXT_PUBLIC_UPLOAD_URL || "http://localhost:4000/graphql";
@@ -112,8 +125,9 @@ export default function Home() {
             Structural Plagiarism Engine
           </h1>
           <p className="text-zinc-400 text-base md:text-lg max-w-2xl">
-            AST fingerprinting with winnowing, Locality-Sensitive Hashing to find
-            candidate pairs, and an LLM review of every suspicious pair.
+            Every student&apos;s submission is compared with every other by AST
+            fingerprints, with the starter code and common boilerplate left out,
+            and an LLM reviews every suspicious pair.
           </p>
         </div>
 
@@ -134,6 +148,7 @@ export default function Home() {
               accept=".zip"
               onChange={handleFileChange}
               className="hidden"
+              data-testid="submissions-input"
             />
 
             <div className="w-12 h-12 rounded-xl bg-emerald-500/10 border border-emerald-500/30 flex items-center justify-center mb-4 text-emerald-400">
@@ -157,8 +172,8 @@ export default function Home() {
               {isUploading ? "Transmitting..." : "Initialize Scan"}
             </h2>
             <p className="text-xs text-zinc-500 max-w-xs">
-              Drag and drop raw codebase archives here or click to browse standard
-              directories.
+              Drop the ZIP of the class&apos;s submissions here, or click to
+              choose it. The scan starts as soon as it is uploaded.
             </p>
           </div>
 
@@ -172,21 +187,59 @@ export default function Home() {
                 A .zip of C/C++
               </span>
               <span className="text-xs text-zinc-500 mt-2">
-                {SOURCE_EXTENSIONS.join(" ")} files are compared; anything else
-                is skipped.
+                One folder or .zip per student; a file on its own is one
+                student too. {SOURCE_EXTENSIONS.join(" ")} files are compared;
+                anything else is skipped.
               </span>
             </div>
 
-            <div className="rounded-2xl border border-zinc-800 bg-zinc-950/80 p-6 flex flex-col justify-center">
+            <div
+              className="rounded-2xl border border-zinc-800 bg-zinc-950/80 p-6 flex flex-col justify-center"
+              data-testid="starter-card"
+            >
               <span className="text-xs text-zinc-500 font-medium mb-2">
-                Flagged at
+                Starter code (optional)
               </span>
-              <span className="text-3xl font-bold text-white tracking-tight">
-                {Math.round(SIMILARITY_THRESHOLD * 100)}% similar
-              </span>
+              <input
+                ref={starterInputRef}
+                type="file"
+                accept={STARTER_ACCEPT}
+                onChange={(e) => setStarterFile(e.target.files?.[0] ?? null)}
+                className="hidden"
+                data-testid="starter-input"
+              />
+              {starterFile ? (
+                <div className="flex items-center gap-2 min-w-0">
+                  <span
+                    className="font-mono text-sm text-emerald-400 truncate"
+                    title={starterFile.name}
+                    data-testid="starter-name"
+                  >
+                    {starterFile.name}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={clearStarter}
+                    disabled={isUploading}
+                    className="shrink-0 text-xs text-zinc-400 hover:text-white underline"
+                  >
+                    remove
+                  </button>
+                </div>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => starterInputRef.current?.click()}
+                  disabled={isUploading}
+                  className="self-start rounded-lg border border-zinc-700 px-3 py-1.5 text-sm text-zinc-200 hover:border-emerald-500/50 hover:text-white transition-colors"
+                >
+                  Choose starter code
+                </button>
+              )}
               <span className="text-xs text-zinc-500 mt-2">
-                Structural similarity of two files&apos; AST fingerprints.
-                Flagged pairs get an LLM forensic report.
+                The code handed out with the assignment, as a .zip or one
+                source file. Students sharing it is not flagged. Choose it
+                before the submissions.
               </span>
             </div>
           </div>

@@ -31,7 +31,7 @@ class JobStatus(str, Enum):
         EXTRACTING   → set by hash-worker when ZIP download from MinIO starts
         PARSING      → set by hash-worker when tree-sitter AST loop starts
         HASHING      → set by hash-worker when Winnowing fingerprinting starts
-        COMPARING    → set by hash-worker when pairwise Jaccard comparison starts
+        COMPARING    → set by hash-worker when the submissions are compared
         AI_ANALYSIS  → set by hash-worker when it hands the pairs to the ai-worker
         COMPLETE     → set by ai-worker after the last report is stored
                        (by hash-worker when no pair was flagged)
@@ -158,8 +158,9 @@ class JobStateManager:
 
         Writes, in one round trip:
             ``job:{jobId}:pairs``          List of pair IDs, highest score first
-            ``job:{jobId}:pair:{pairId}``  Hash with file names, score and
-                                           fingerprint sizes
+            ``job:{jobId}:pair:{pairId}``  Hash with the submission names, scores,
+                                           fingerprint counts, matched lines and
+                                           files (``filesA``/``filesB`` as JSON)
         Also clears ``job:{jobId}:ai_done`` so a re-run of the job counts its
         AI progress from zero. ``pairs`` are SuspiciousPairEvent dicts.
         """
@@ -168,13 +169,22 @@ class JobStateManager:
         pipe.delete(f"job:{job_id}:pairs", f"job:{job_id}:ai_done")
         for pair in ordered:
             meta_key = f"job:{job_id}:pair:{pair['pairId']}"
+            pipe.delete(meta_key)       # a re-run must not keep an earlier run's fields
             pipe.hset(meta_key, mapping={
-                "pairId":           str(pair["pairId"]),
-                "fileAName":        str(pair["fileAName"]),
-                "fileBName":        str(pair["fileBName"]),
-                "similarityScore":  str(pair["similarityScore"]),
-                "fingerprintSizeA": str(pair.get("fingerprintSizeA", 0)),
-                "fingerprintSizeB": str(pair.get("fingerprintSizeB", 0)),
+                "pairId":             str(pair["pairId"]),
+                "fileAName":          str(pair["fileAName"]),
+                "fileBName":          str(pair["fileBName"]),
+                "similarityScore":    str(pair["similarityScore"]),
+                "containmentScore":   str(pair.get("containmentScore", 0.0)),
+                "sharedFingerprints": str(pair.get("sharedFingerprints", 0)),
+                "fingerprintSizeA":   str(pair.get("fingerprintSizeA", 0)),
+                "fingerprintSizeB":   str(pair.get("fingerprintSizeB", 0)),
+                "linesA":             str(pair.get("linesA", 0)),
+                "linesB":             str(pair.get("linesB", 0)),
+                "matchedLinesA":      str(pair.get("matchedLinesA", 0)),
+                "matchedLinesB":      str(pair.get("matchedLinesB", 0)),
+                "filesA":             json.dumps(list(pair.get("filesA") or [])),
+                "filesB":             json.dumps(list(pair.get("filesB") or [])),
             })
             pipe.expire(meta_key, JOB_PAIRS_TTL_SECONDS)
         if ordered:

@@ -74,7 +74,10 @@ export interface JobCreatedEvent {
   submissionZipKey:    string;
   submittedAt:         string;
   fileCount:           number;
-  similarityThreshold: number;
+  /** Left out: the hash worker's default (SUSPICIOUS_PAIR_THRESHOLD) applies */
+  similarityThreshold?: number;
+  /** The starter code in the same bucket, a ZIP or one source file: submissions/{jobId}-base{ext} */
+  baseCodeKey?:        string;
   label?:              string;
 }
 

@@ -1,0 +1,40 @@
+{
+  "about": "Which submissions of the calibration corpus were copied from which. Every pair of submissions in one entry of 'copies' is a copy; every other pair of the same assignment is independent work. See README.md.",
+  "targets": {"precision": 0.9, "recall": 0.9},
+  "assignments": {
+    "grades": {
+      "task": "Read 'name score' lines and print the average, median, highest and lowest score and how many students got each letter grade. Students fill in five functions of a program they are given.",
+      "starter": "starter",
+      "copies": [
+        {"members": ["s01", "s07"], "how": "s07 is s01 with every local variable renamed and braces and comments changed"},
+        {"members": ["s04", "s08"], "how": "s08 is s04 with the functions in another order, while loops rewritten as for loops, a do-while instead of a while, and comparisons turned around"},
+        {"members": ["s02", "s09"], "how": "s09 is s02 padded with helper functions nobody calls, dead branches and extra bookkeeping"}
+      ]
+    },
+    "bank": {
+      "task": "Implement an Account class (deposit, withdraw, transfer, interest, history, statement) declared in a given header, for a given main.cpp.",
+      "starter": "starter",
+      "copies": [
+        {"members": ["s01", "s06", "s07"], "how": "a ring: s06 copied s01 (parameters renamed, methods reordered, conditions turned around), then s07 copied s06, renamed it again and split it into two files"}
+      ],
+      "notes": "s03 also handed in account_old.cpp, an older copy of its own account.cpp. Files of one submission are never compared with each other."
+    },
+    "wordfreq": {
+      "task": "Count the words of standard input, case-insensitively, and print the N most frequent (ties alphabetically). No starter code.",
+      "starter": null,
+      "copies": [
+        {"members": ["s05", "s07"], "how": "s07 split s05 into three files and renamed the class, its members and the locals"},
+        {"members": ["s01", "s08"], "how": "a partial copy: s08 took s01's counting and ranking functions (renamed) and wrote its own argument handling and output"}
+      ]
+    },
+    "linkedlist": {
+      "task": "Implement six functions of a sorted singly linked list (insert, remove, reverse, length, contains, free) for a given program.",
+      "starter": "starter",
+      "copies": [
+        {"members": ["s02", "s07"], "how": "s07 is s02 with names, layout and comments changed"},
+        {"members": ["s04", "s08"], "how": "s08 is s04 with the functions in another order, while loops as for loops and comparisons rewritten"},
+        {"members": ["s06", "s09"], "how": "s09 is s06 padded with helper functions nobody calls and debug output"}
+      ]
+    }
+  }
+}

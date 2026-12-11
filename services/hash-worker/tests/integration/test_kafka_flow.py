@@ -17,12 +17,21 @@ from kafka import KafkaProducer as RawProducer
 from kafka.structs import OffsetAndMetadata, TopicPartition
 from minio import Minio
 
+from cpp_samples import CLASS
 from handler import WorkerConfig, handle_job_created
 from kafka_client import HashWorkerKafkaClient, KafkaConfig
 from minio_client import MinIOClient
 from state import JobStateManager
 
 pytestmark = pytest.mark.integration
+
+
+def _zip(files: dict[str, str | bytes]) -> bytes:
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
+        for name, content in files.items():
+            zf.writestr(name, content)
+    return buf.getvalue()
 
 
 def _kafka_config(infra, group: str, **overrides: object) -> KafkaConfig:
@@ -139,16 +148,14 @@ class TestFullKafkaFlow:
         group = f"hash-workers-test-{job_id}"
         bucket = infra.submissions_bucket
 
-        # 1. Create and upload test ZIP to MinIO
-        cpp_files = {
-            "a.cpp": "int solve(int n) { int r=0; for(int i=0;i<n;i++){r+=i*i;} return r; }",
-            "b.cpp": "int solve(int c) { int t=0; for(int j=0;j<c;j++){t+=j*j;} return t; }",
-        }
-        buf = io.BytesIO()
-        with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
-            for name, code in cpp_files.items():
-                zf.writestr(name, code)
-        zip_bytes = buf.getvalue()
+        # 1. Create and upload test ZIP to MinIO: alice and carol are folders,
+        #    bob (who copied alice) a ZIP inside the ZIP
+        zip_bytes = _zip({
+            "alice/main.cpp": CLASS["alice/main.cpp"],
+            "alice/main_old.cpp": CLASS["alice/main_old.cpp"],
+            "bob.zip": _zip({"main.cpp": CLASS["bob/main.cpp"], "stats.h": CLASS["bob/stats.h"]}),
+            "carol/main.cpp": CLASS["carol/main.cpp"],
+        })
 
         minio_client = Minio(
             infra.minio_endpoint, access_key=infra.minio_access_key,
@@ -174,13 +181,12 @@ class TestFullKafkaFlow:
         # 3. Start the kafka worker in a background thread
         client = HashWorkerKafkaClient(_kafka_config(infra, group, poll_timeout_ms=500))
         worker_thread = _start_worker(
-            client, infra,
-            WorkerConfig(bucket=bucket, reports_bucket=infra.reports_bucket, threshold=0.0),
+            client, infra, WorkerConfig(bucket=bucket, reports_bucket=infra.reports_bucket),
         )
 
-        # 4. Poll Redis until the hash stage hands off. These two files are
-        #    structurally identical, so they are flagged and the job waits in
-        #    AI_ANALYSIS for the ai-worker (which sets COMPLETE).
+        # 4. Poll Redis until the hash stage hands off. alice and bob are
+        #    flagged, so the job waits in AI_ANALYSIS for the ai-worker (which
+        #    sets COMPLETE).
         r = redis_lib.from_url(infra.redis_url, decode_responses=True)
         deadline = time.time() + 30
         status = None
@@ -200,6 +206,7 @@ class TestFullKafkaFlow:
         try:
             assert status in ("AI_ANALYSIS", "COMPLETE"), f"Hash stage did not finish: {status}"
             assert status_data["pairs_total"] == "1"
+            assert status_data["total_submissions"] == "3"
 
             # Result JSON exists in MinIO
             response = minio_client.get_object(bucket, f"results/{job_id}.json")
@@ -212,9 +219,10 @@ class TestFullKafkaFlow:
             pair_ids = r.lrange(f"job:{job_id}:pairs", 0, -1)
             assert len(pair_ids) == 1
             meta = r.hgetall(f"job:{job_id}:pair:{pair_ids[0]}")
-            assert {meta["fileAName"], meta["fileBName"]} == {"a.cpp", "b.cpp"}
-            src = minio_client.get_object(infra.reports_bucket, f"extracted/{job_id}/a.cpp")
-            assert "int solve" in src.read().decode("utf-8")
+            assert (meta["fileAName"], meta["fileBName"]) == ("alice", "bob")
+            assert json.loads(meta["filesB"]) == ["main.cpp", "stats.h"]
+            src = minio_client.get_object(infra.reports_bucket, f"extracted/{job_id}/bob")
+            assert src.read().decode("utf-8").startswith("// ===== main.cpp =====\n")
             src.close()
             src.release_conn()
 
@@ -229,8 +237,11 @@ class TestFullKafkaFlow:
             except Exception:
                 pass
             try:
-                r.delete(f"job:{job_id}:status")
-                r.delete(f"job:{job_id}:pairs")
+                for pair_id in r.lrange(f"job:{job_id}:pairs", 0, -1):
+                    r.delete(f"job:{job_id}:pair:{pair_id}")
+                r.delete(f"job:{job_id}:status", f"job:{job_id}:pairs")
+                for name in ("alice", "bob"):
+                    minio_client.remove_object(infra.reports_bucket, f"extracted/{job_id}/{name}")
             except Exception:
                 pass
 

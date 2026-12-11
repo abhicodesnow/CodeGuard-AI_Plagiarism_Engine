@@ -11,7 +11,7 @@ export const typeDefs = /* GraphQL */ `
   """ISO 8601 UTC datetime string. Example: "2024-01-15T10:30:00Z"."""
   scalar DateTime
 
-  """0.0–1.0 similarity ratio. Example: 0.8473."""
+  """0.0–1.0 ratio. Example: 0.8473."""
   scalar SimilarityScore
 
 
@@ -49,12 +49,25 @@ export const typeDefs = /* GraphQL */ `
     suspiciousPairCount: Int
     """Flagged pairs that already have a forensic report."""
     pairsAnalyzed: Int
+    """
+    Submissions compared with each other: each top-level folder, ZIP or file
+    of the upload is one student's submission. Null until parsing finishes.
+    """
+    totalSubmissions: Int
     """C/C++ files parsed and fingerprinted."""
     totalFiles: Int
-    """Files skipped (too large, not UTF-8, unparseable)."""
+    """Files skipped (too large, not text, unreadable)."""
     skippedFiles: Int
-    """Pairs the LSH index proposed for an exact Jaccard check."""
-    candidatePairs: Int
+    """
+    Fingerprints of the starter code, removed from every submission. Null when
+    no starter code was uploaded.
+    """
+    baseCodeFingerprints: Int
+    """
+    Fingerprints removed because more submissions share them than the
+    common-code limit allows (boilerplate, code with one way to write it).
+    """
+    commonFingerprints: Int
   }
 
   """
@@ -64,9 +77,31 @@ export const typeDefs = /* GraphQL */ `
   type SuspiciousPair {
     pairId: ID!
     jobId: ID!
+    """Name of submission A (a top-level folder or ZIP of the upload, or a lone file)."""
     fileAName: String
+    """Name of submission B."""
     fileBName: String
+    """
+    2|A∩B| / (|A|+|B|) of the two submissions' fingerprints, after the starter
+    code and common code are removed. Pairs are flagged on it.
+    """
     similarityScore: SimilarityScore
+    """|A∩B| / min(|A|, |B|): how much of the smaller submission is in the other."""
+    containmentScore: SimilarityScore
+    """Fingerprints the two submissions share (|A∩B|)."""
+    sharedFingerprints: Int
+    """Files of submission A, in the order of its document."""
+    filesA: [String!]!
+    """Files of submission B, in the order of its document."""
+    filesB: [String!]!
+    """Lines of submission A's document (its files one after another)."""
+    linesA: Int
+    """Lines of submission B's document."""
+    linesB: Int
+    """Lines of A's document inside a passage that matches B. The report has the passages."""
+    matchedLinesA: Int
+    """Lines of B's document inside a passage that matches A."""
+    matchedLinesB: Int
     """LIKELY_PLAGIARISM | POSSIBLE_COINCIDENCE | INCONCLUSIVE. Null until the AI report is stored."""
     verdict: String
     """0.0–1.0 confidence of the verdict. Null until the AI report is stored."""
@@ -100,10 +135,12 @@ export const typeDefs = /* GraphQL */ `
 
   input UploadSubmissionsInput {
     """
-    Similarity threshold for flagging pairs. Default: 0.70.
-    Range: 0.0 (flag everything) to 1.0 (flag only identical files).
+    Similarity threshold for flagging pairs, 0.0 (flag everything) to 1.0
+    (flag only identical submissions). Leave it out to use the hash worker's
+    default (SUSPICIOUS_PAIR_THRESHOLD, 0.40: chosen on the calibration
+    benchmark, see services/hash-worker/calibration).
     """
-    similarityThreshold: Float = 0.70
+    similarityThreshold: Float
 
     """
     Optional label for the job (e.g., "CS101 Assignment 3").
@@ -118,9 +155,14 @@ export const typeDefs = /* GraphQL */ `
     """
     Upload a ZIP file of C++ code submissions for plagiarism analysis.
 
-    The ZIP file is passed as a multipart form field named "file".
+    The ZIP file is passed as a multipart form field named "file". Each
+    top-level folder, ZIP or file in it is one student's submission. The
+    starter code handed out with the assignment can go in a second field,
+    "baseCode": a ZIP or one C/C++ source file. Code from it is not counted
+    as shared between students.
+
     This mutation:
-    1. Streams the ZIP to MinIO (never buffered in API memory)
+    1. Streams the ZIP (and the starter code) to MinIO (never buffered in API memory)
     2. Writes PENDING status to Redis
     3. Produces a JOB_CREATED event to Kafka
     4. Returns immediately with the jobId — processing is asynchronous

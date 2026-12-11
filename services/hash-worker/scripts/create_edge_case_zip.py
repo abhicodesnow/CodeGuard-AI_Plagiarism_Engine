@@ -1,12 +1,14 @@
-"""Create edge case ZIP files and upload to MinIO.
+"""Create edge case ZIP files and upload them to MinIO.
 
 Usage:
     python scripts/create_edge_case_zip.py --case single_file
     python scripts/create_edge_case_zip.py --case all_broken
     python scripts/create_edge_case_zip.py --case no_cpp_files
-    python scripts/create_edge_case_zip.py --case giant_cheating_ring
+    python scripts/create_edge_case_zip.py --case cheating_ring
+    python scripts/create_edge_case_zip.py --case zips_in_the_zip
 
-Requires: docker compose up (MinIO at localhost:9000)
+Each case prints what the job should end with. Requires: docker compose up
+(MinIO at localhost:9000).
 """
 
 from __future__ import annotations
@@ -14,37 +16,74 @@ from __future__ import annotations
 import argparse
 import io
 import os
+import re
+import sys
 import zipfile
+from pathlib import Path
 
 from minio import Minio
 
-CASES: dict[str, dict[str, str | bytes]] = {
-    "single_file": {
-        "only_one.cpp": "int main() { return 0; }",
-    },
-    "all_broken": {
-        "broken_a.cpp": "int bad_function( { int x = ; return x }",
-        "broken_b.cpp": "class Incomplete { void method( }",
-        "broken_c.cpp": "#include <iostream> int main { cout << ; }",
-    },
-    "no_cpp_files": {
-        "readme.txt":   "No C++ here",
-        "notes.pdf":    "binary data",
-    },
-    "giant_cheating_ring": {
-        # 10 identical files — all should flag as suspicious pairs
-        **{
-            f"student_{chr(65 + i)}.cpp": (
-                "int main() {\n"
-                "    int x = 1;\n"
-                "    for (int i = 0; i < 10; i++) { x += i * i; }\n"
-                "    if (x > 100) { x = x / 2; }\n"
-                "    return x;\n"
-                "}\n"
-            )
-            for i in range(10)
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tests"))
+
+from cpp_samples import ALICE, BOB_MAIN, BOB_STATS, CAROL, DAVE_OWN, ERIN_OWN, FRANK  # noqa: E402
+
+_ALICE_NAMES = r"\b(sum_of_squares|count_above|average|values|total|count|limit|sum|data|x|v)\b"
+
+
+def _renamed(source: str, suffix: str) -> str:
+    """*source* with its identifiers renamed: the same tokens, different text."""
+    return re.sub(_ALICE_NAMES, lambda m: f"{m[0]}_{suffix}", source)
+
+
+def _zip(files: dict[str, str | bytes]) -> bytes:
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
+        for name, content in files.items():
+            zf.writestr(name, content)
+    return buf.getvalue()
+
+
+CASES: dict[str, tuple[dict[str, str | bytes], str]] = {
+    "single_file": (
+        {"only_one.cpp": ALICE},
+        "FAILED: need at least 2 submissions to compare",
+    ),
+    "all_broken": (
+        {
+            "broken_a.cpp": "int bad_function( { int x = ; return x }",
+            "broken_b.cpp": "class Incomplete { void method( }",
+            "broken_c.cpp": "#include <iostream> int main { cout << ; }",
         },
-    },
+        "COMPLETE with no suspicious pairs (the files with syntax errors are listed "
+        "in the results)",
+    ),
+    "no_cpp_files": (
+        {"readme.txt": "No C++ here", "notes.pdf": "binary data"},
+        "FAILED: no C/C++ source files",
+    ),
+    "cheating_ring": (
+        # Four students hand in one program with the names changed, four work
+        # alone. A ring bigger than the common-code limit (5 submissions here,
+        # 30% of a large class) would look like boilerplate: see
+        # calibration/README.md.
+        {
+            **{f"ring{i}/main.cpp": _renamed(ALICE, f"r{i}") for i in range(1, 5)},
+            "carol/main.cpp": CAROL,
+            "frank/table.cpp": FRANK,
+            "gina/table.cpp": DAVE_OWN,
+            "hugo/table.cpp": ERIN_OWN,
+        },
+        "COMPLETE or AI_ANALYSIS with the 6 pairs of ring1..ring4 flagged, nothing else",
+    ),
+    "zips_in_the_zip": (
+        # Every student handed in a ZIP; bob's is a copy of alice's
+        {
+            "alice.zip": _zip({"main.cpp": ALICE}),
+            "bob.zip": _zip({"main.cpp": BOB_MAIN, "stats.h": BOB_STATS}),
+            "carol.zip": _zip({"main.cpp": CAROL}),
+        },
+        "COMPLETE or AI_ANALYSIS with alice–bob flagged, nothing else",
+    ),
 }
 
 
@@ -63,28 +102,21 @@ def main() -> None:
     if not client.bucket_exists(bucket):
         client.make_bucket(bucket)
 
-    files = CASES[args.case]
-    buf = io.BytesIO()
-    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
-        for name, content in files.items():
-            if isinstance(content, str):
-                content = content.encode("utf-8")
-            zf.writestr(name, content)
-    zip_size = buf.tell()
-    buf.seek(0)
-
+    files, expected = CASES[args.case]
+    data = _zip(files)
     object_key = f"edge-{args.case}.zip"
     client.put_object(
         bucket_name=bucket,
         object_name=object_key,
-        data=buf,
-        length=zip_size,
+        data=io.BytesIO(data),
+        length=len(data),
         content_type="application/zip",
     )
 
     print(f"✓ Uploaded edge case ZIP: {object_key}")
     print(f"  Files: {len(files)}")
     print(f"  Run: python main.py --zip {bucket}/{object_key} --job-id edge-{args.case}")
+    print(f"  Expected: {expected}")
 
 
 if __name__ == "__main__":

@@ -1,6 +1,7 @@
 """main.py --zip: the one-shot CLI pipeline against the real MinIO and Redis.
 
-Runs the worker as a subprocess, the way a developer would from this directory.
+Runs the worker as a subprocess, the way a developer would from this directory,
+on the sample classes in tests/cpp_samples.py.
 """
 
 from __future__ import annotations
@@ -17,15 +18,20 @@ import pytest
 import redis as redis_lib
 from minio import Minio
 
+from cpp_samples import ALICE, BOB_MAIN, BOB_STATS, CAROL, STARTER, STARTER_CLASS
+
 pytestmark = pytest.mark.integration
 
 SERVICE_DIR = Path(__file__).resolve().parents[2]
 
 
-def _run_pipeline(infra, zip_path: str, job_id: str, timeout: int) -> subprocess.CompletedProcess[str]:
-    """python main.py --zip BUCKET/KEY --job-id ID, pointed at the test stack."""
+def _run_pipeline(
+    infra, zip_path: str, job_id: str, timeout: int, base: str | None = None,
+) -> subprocess.CompletedProcess[str]:
+    """python main.py --zip BUCKET/KEY --job-id ID [--base KEY], pointed at the test stack."""
     return subprocess.run(
-        [sys.executable, "main.py", "--zip", zip_path, "--job-id", job_id],
+        [sys.executable, "main.py", "--zip", zip_path, "--job-id", job_id,
+         *(["--base", base] if base else [])],
         cwd=SERVICE_DIR,
         capture_output=True,
         text=True,
@@ -51,182 +57,144 @@ def _make_zip(files: dict[str, str | bytes]) -> bytes:
     return buf.getvalue()
 
 
+def _minio(infra) -> Minio:
+    client = Minio(
+        infra.minio_endpoint,
+        access_key=infra.minio_access_key,
+        secret_key=infra.minio_secret_key,
+        secure=False,
+    )
+    if not client.bucket_exists(infra.submissions_bucket):
+        client.make_bucket(infra.submissions_bucket)
+    return client
+
+
+def _put(client: Minio, bucket: str, key: str, data: bytes) -> None:
+    client.put_object(bucket, key, io.BytesIO(data), len(data))
+
+
+def _get(client: Minio, bucket: str, key: str) -> bytes:
+    response = client.get_object(bucket, key)
+    try:
+        return response.read()
+    finally:
+        response.close()
+        response.release_conn()
+
+
+def _cleanup(client: Minio, infra, job_ids: list[str], keys: list[str]) -> None:
+    r = redis_lib.from_url(infra.redis_url, decode_responses=True)
+    for job_id in job_ids:
+        for pair_id in r.lrange(f"job:{job_id}:pairs", 0, -1):
+            r.delete(f"job:{job_id}:pair:{pair_id}")
+        r.delete(f"job:{job_id}:status", f"job:{job_id}:pairs")
+        keys = [*keys, f"results/{job_id}.json"]
+        try:
+            docs = list(client.list_objects(
+                infra.reports_bucket, prefix=f"extracted/{job_id}/", recursive=True,
+            ))
+        except Exception:
+            docs = []
+        for doc in docs:
+            client.remove_object(infra.reports_bucket, doc.object_name)
+    for key in keys:
+        try:
+            client.remove_object(infra.submissions_bucket, key)
+        except Exception:
+            pass
+
+
 class TestFullPipelineOnRealZip:
-    """End-to-end: create ZIP → upload → run pipeline → verify results."""
+    """Upload a class's ZIP, run main.py --zip, check MinIO and Redis."""
 
-    def test_full_pipeline_on_real_zip(self, infra) -> None:
-        # 3 plagiarism pairs (6 files total)
-        cpp_files = {
-            "pair1_orig.cpp": (
-                "int solve(int n) {\n"
-                "    int result = 0;\n"
-                "    for (int i = 0; i < n; i++) {\n"
-                "        result += i * i;\n"
-                "        if (i % 2 == 0) { result -= i; }\n"
-                "    }\n"
-                "    int final_val = result + n;\n"
-                "    for (int j = 0; j < n; j++) { final_val += j; }\n"
-                "    return final_val;\n"
-                "}\n"
-            ),
-            "pair1_clone.cpp": (
-                "int solve(int count) {\n"
-                "    int total = 0;\n"
-                "    for (int idx = 0; idx < count; idx++) {\n"
-                "        total += idx * idx;\n"
-                "        if (idx % 2 == 0) { total -= idx; }\n"
-                "    }\n"
-                "    int answer = total + count;\n"
-                "    for (int k = 0; k < count; k++) { answer += k; }\n"
-                "    return answer;\n"
-                "}\n"
-            ),
-            "pair2_orig.cpp": (
-                "int sort_arr(int arr[], int size) {\n"
-                "    for (int i = 0; i < size - 1; i++) {\n"
-                "        for (int j = 0; j < size - i - 1; j++) {\n"
-                "            if (arr[j] > arr[j + 1]) {\n"
-                "                int temp = arr[j];\n"
-                "                arr[j] = arr[j + 1];\n"
-                "                arr[j + 1] = temp;\n"
-                "            }\n"
-                "        }\n"
-                "    }\n"
-                "    return 0;\n"
-                "}\n"
-            ),
-            "pair2_clone.cpp": (
-                "int sort_arr(int data[], int length) {\n"
-                "    for (int x = 0; x < length - 1; x++) {\n"
-                "        for (int y = 0; y < length - x - 1; y++) {\n"
-                "            if (data[y] > data[y + 1]) {\n"
-                "                int tmp = data[y];\n"
-                "                data[y] = data[y + 1];\n"
-                "                data[y + 1] = tmp;\n"
-                "            }\n"
-                "        }\n"
-                "    }\n"
-                "    return 0;\n"
-                "}\n"
-            ),
-            "pair3_orig.cpp": (
-                "int fibonacci(int n) {\n"
-                "    if (n <= 0) return 0;\n"
-                "    if (n == 1) return 1;\n"
-                "    int a = 0, b = 1;\n"
-                "    for (int i = 2; i <= n; i++) {\n"
-                "        int c = a + b; a = b; b = c;\n"
-                "    }\n"
-                "    return b;\n"
-                "}\n"
-                "int factorial(int n) {\n"
-                "    int result = 1;\n"
-                "    for (int i = 2; i <= n; i++) { result *= i; }\n"
-                "    return result;\n"
-                "}\n"
-            ),
-            "pair3_clone.cpp": (
-                "int fibonacci(int num) {\n"
-                "    if (num <= 0) return 0;\n"
-                "    if (num == 1) return 1;\n"
-                "    int prev = 0, curr = 1;\n"
-                "    for (int step = 2; step <= num; step++) {\n"
-                "        int next = prev + curr; prev = curr; curr = next;\n"
-                "    }\n"
-                "    return curr;\n"
-                "}\n"
-                "int factorial(int val) {\n"
-                "    int product = 1;\n"
-                "    for (int k = 2; k <= val; k++) { product *= k; }\n"
-                "    return product;\n"
-                "}\n"
-            ),
-        }
-
-        # Create and upload ZIP
-        zip_bytes = _make_zip(cpp_files)
-        minio_client = Minio(
-            infra.minio_endpoint,
-            access_key=infra.minio_access_key,
-            secret_key=infra.minio_secret_key,
-            secure=False,
-        )
+    def test_submissions_are_compared_and_the_copy_is_flagged(self, infra) -> None:
+        # alice: a folder of 2 files; bob: a ZIP inside the ZIP (he copied
+        # alice); carol: a folder. The class sits in a folder of its own.
+        upload = _make_zip({
+            "hw3/alice/main.cpp": ALICE,
+            "hw3/alice/main_old.cpp": ALICE,
+            "hw3/bob.zip": _make_zip({"main.cpp": BOB_MAIN, "stats.h": BOB_STATS}),
+            "hw3/carol/main.cpp": CAROL,
+        })
+        client = _minio(infra)
         bucket = infra.submissions_bucket
-        if not minio_client.bucket_exists(bucket):
-            minio_client.make_bucket(bucket)
-
         object_key = "test-cli-pipeline.zip"
-        minio_client.put_object(
-            bucket_name=bucket,
-            object_name=object_key,
-            data=io.BytesIO(zip_bytes),
-            length=len(zip_bytes),
-            content_type="application/zip",
-        )
-
         job_id = "test-cli-pipeline-001"
+        _put(client, bucket, object_key, upload)
 
         try:
-            # Run the pipeline as a subprocess
             result = _run_pipeline(infra, f"{bucket}/{object_key}", job_id, timeout=60)
-
             assert result.returncode == 0, (
                 f"Pipeline exited with code {result.returncode}\n"
-                f"STDOUT:\n{result.stdout}\n"
-                f"STDERR:\n{result.stderr}"
+                f"STDOUT:\n{result.stdout}\nSTDERR:\n{result.stderr}"
             )
 
-            # Verify result JSON in MinIO
-            response = minio_client.get_object(bucket, f"results/{job_id}.json")
-            try:
-                result_data = json.loads(response.read().decode("utf-8"))
-            finally:
-                response.close()
-                response.release_conn()
+            summary = json.loads(_get(client, bucket, f"results/{job_id}.json"))
+            assert summary["totalSubmissions"] == 3
+            assert summary["totalFiles"] == 5
+            assert [s["name"] for s in summary["submissions"]] == ["alice", "bob", "carol"]
+            [pair] = summary["suspiciousPairs"]
+            assert (pair["fileAName"], pair["fileBName"]) == ("alice", "bob")
+            assert pair["schemaVersion"] == 2
+            assert pair["similarityScore"] > 0.9
+            assert pair["filesB"] == ["main.cpp", "stats.h"]
+            assert pair["matches"]
 
-            assert result_data["totalFiles"] == 6, (
-                f"Expected 6 total files, got {result_data['totalFiles']}"
-            )
-            assert len(result_data["suspiciousPairs"]) >= 3, (
-                f"Expected >= 3 suspicious pairs, got {len(result_data['suspiciousPairs'])}"
-            )
-            for pair in result_data["suspiciousPairs"]:
-                assert pair["similarityScore"] >= 0.5, (
-                    f"Pair {pair['pairId']} similarity {pair['similarityScore']} < 0.5"
-                )
-                # Verify SuspiciousPairEvent schema fields
-                assert "schemaVersion" in pair
-                assert "eventType" in pair
-                assert pair["eventType"] == "SUSPICIOUS_PAIR"
-                assert pair["fileAObjectKey"].startswith("extracted/")
+            # The documents the ai-worker and the side-by-side view read
+            alice = _get(client, infra.reports_bucket, f"extracted/{job_id}/alice").decode()
+            assert alice.startswith("// ===== main.cpp =====\n#include <iostream>")
+            assert "// ===== main_old.cpp =====" in alice
 
-            # Verify Redis status
             r = redis_lib.from_url(infra.redis_url, decode_responses=True)
-            status_data = r.hgetall(f"job:{job_id}:status")
-            assert status_data, "Redis status hash not found"
-            assert status_data["status"] == "COMPLETE"
-            assert status_data["progress"] == "100"
+            status = r.hgetall(f"job:{job_id}:status")
+            assert status["status"] == "COMPLETE"
+            assert status["progress"] == "100"
+            assert status["total_submissions"] == "3"
+            assert status["total_files"] == "5"
 
-            # Verify job pairs stored
-            pairs = r.lrange(f"job:{job_id}:pairs", 0, -1)
-            assert len(pairs) >= 3, f"Expected >= 3 pair IDs, got {len(pairs)}"
-
+            pair_ids = r.lrange(f"job:{job_id}:pairs", 0, -1)
+            assert pair_ids == [pair["pairId"]]
+            meta = r.hgetall(f"job:{job_id}:pair:{pair_ids[0]}")
+            assert (meta["fileAName"], meta["fileBName"]) == ("alice", "bob")
+            assert float(meta["containmentScore"]) > 0.9
+            assert json.loads(meta["filesA"]) == ["main.cpp", "main_old.cpp"]
+            assert int(meta["matchedLinesA"]) > 0
         finally:
-            # Cleanup
-            try:
-                minio_client.remove_object(bucket, object_key)
-            except Exception:
-                pass
-            try:
-                minio_client.remove_object(bucket, f"results/{job_id}.json")
-            except Exception:
-                pass
-            try:
-                r = redis_lib.from_url(infra.redis_url, decode_responses=True)
-                r.delete(f"job:{job_id}:status")
-                r.delete(f"job:{job_id}:pairs")
-            except Exception:
-                pass
+            _cleanup(client, infra, [job_id], [object_key])
+
+    def test_starter_code_given_with_base_is_removed(self, infra) -> None:
+        client = _minio(infra)
+        bucket = infra.submissions_bucket
+        object_key, base_key = "test-cli-starter.zip", "test-cli-starter-base.cpp"
+        _put(client, bucket, object_key, _make_zip(STARTER_CLASS))
+        _put(client, bucket, base_key, STARTER.encode())
+        jobs = ["test-cli-starter-001", "test-cli-starter-002"]
+
+        try:
+            # Without it, the starter code dave and erin both kept flags them
+            plain = _run_pipeline(infra, f"{bucket}/{object_key}", jobs[0], timeout=60)
+            assert plain.returncode == 0, plain.stderr
+            summary = json.loads(_get(client, bucket, f"results/{jobs[0]}.json"))
+            assert [(p["fileAName"], p["fileBName"]) for p in summary["suspiciousPairs"]] == [
+                ("dave", "erin"),
+            ]
+
+            with_base = _run_pipeline(
+                infra, f"{bucket}/{object_key}", jobs[1], timeout=60, base=base_key,
+            )
+            assert with_base.returncode == 0, with_base.stderr
+            summary = json.loads(_get(client, bucket, f"results/{jobs[1]}.json"))
+            assert summary["suspiciousPairs"] == []
+            assert summary["starterCode"]["files"] == [base_key]
+            assert summary["starterCode"]["fingerprints"] > 50
+
+            status = redis_lib.from_url(infra.redis_url, decode_responses=True).hgetall(
+                f"job:{jobs[1]}:status",
+            )
+            assert status["status"] == "COMPLETE"
+            assert int(status["base_fingerprints"]) == summary["starterCode"]["fingerprints"]
+        finally:
+            _cleanup(client, infra, jobs, [object_key, base_key])
 
 
 class TestPipelineFailsGracefullyOnMissingZip:

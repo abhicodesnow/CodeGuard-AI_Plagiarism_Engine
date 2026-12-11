@@ -1,11 +1,16 @@
 #!/usr/bin/env python3
-"""Smoke test of a running stack: upload a ZIP, follow the job, check the results.
+"""Smoke test of a running stack: upload a class, follow the job, check the results.
 
 Runs against `docker compose up` on this machine (gateway on :4000, web on :3000)
 and needs nothing but Python 3.11+. CI runs it after starting the whole stack:
 
     docker compose up -d --wait
     python3 scripts/smoke_test.py
+
+The upload is the sample class of services/hash-worker/scripts/
+create_integration_fixtures.py with its starter code: six students, one of
+whom (bob) copied another (alice), renamed everything and split the code in
+two. Two others share only the starter code. Exactly alice–bob must be flagged.
 
 Without an LLM key the ai-worker stores INCONCLUSIVE fallback reports. That is
 enough here: the test checks that every pair gets a verdict and a report, not
@@ -27,9 +32,10 @@ from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[1]
 FIXTURE_SCRIPT = REPO / "services" / "hash-worker" / "scripts" / "create_integration_fixtures.py"
-THRESHOLD = 0.7  # what the web UI sends
-# The fixture's canonical clone: student_bob.cpp is student_alice.cpp with renamed variables
-EXPECTED_PAIR = {"student_alice.cpp", "student_bob.cpp"}
+# The fixture's one copy: bob is alice's code renamed and split into two files
+EXPECTED_PAIRS = [{"alice", "bob"}]
+EXPECTED_SUBMISSIONS = 6            # alice, bob (a ZIP in the ZIP), carol, dave, erin, frank
+EXPECTED_FILES = 8
 
 UPLOAD_MUTATION = """
 mutation Upload($input: UploadSubmissionsInput) {
@@ -38,9 +44,14 @@ mutation Upload($input: UploadSubmissionsInput) {
 STATUS_QUERY = "query($id: ID!) { jobStatus(jobId: $id) { status progress message } }"
 RESULT_QUERY = """
 query($id: ID!) {
-  jobStatus(jobId: $id) { status progress suspiciousPairCount pairsAnalyzed }
+  jobStatus(jobId: $id) {
+    status progress suspiciousPairCount pairsAnalyzed
+    totalSubmissions totalFiles baseCodeFingerprints commonFingerprints
+  }
   suspiciousPairs(jobId: $id) {
-    pairId fileAName fileBName similarityScore verdict forensicReportKey
+    pairId fileAName fileBName similarityScore containmentScore sharedFingerprints
+    filesA filesB linesA linesB matchedLinesA matchedLinesB
+    verdict forensicReportKey
   }
 }"""
 
@@ -67,19 +78,27 @@ def graphql(gateway: str, query: str, variables: dict[str, object]) -> dict:
     return result["data"]
 
 
-def upload(gateway: str, zip_path: Path) -> str:
-    """POST the ZIP the way the web UI does: an "operations" field and a "file" field."""
+def upload(gateway: str, zip_path: Path, starter_path: Path | None = None) -> str:
+    """POST the ZIP the way the web UI does: an "operations" field, a "file" field
+    and, with starter code, a "baseCode" field. No threshold: the worker's default."""
     boundary = uuid.uuid4().hex
     operations = json.dumps({
         "query": UPLOAD_MUTATION,
-        "variables": {"input": {"similarityThreshold": THRESHOLD, "label": zip_path.name}},
+        "variables": {"input": {"label": zip_path.name}},
     })
+
+    def file_part(field: str, path: Path, content_type: str) -> bytes:
+        return b"".join([
+            f'--{boundary}\r\nContent-Disposition: form-data; name="{field}"; '
+            f'filename="{path.name}"\r\nContent-Type: {content_type}\r\n\r\n'.encode(),
+            path.read_bytes(), b"\r\n",
+        ])
+
     body = b"".join([
         f'--{boundary}\r\nContent-Disposition: form-data; name="operations"\r\n\r\n'.encode(),
         operations.encode(), b"\r\n",
-        f'--{boundary}\r\nContent-Disposition: form-data; name="file"; '
-        f'filename="{zip_path.name}"\r\nContent-Type: application/zip\r\n\r\n'.encode(),
-        zip_path.read_bytes(), b"\r\n",
+        file_part("file", zip_path, "application/zip"),
+        file_part("baseCode", starter_path, "text/plain") if starter_path else b"",
         f"--{boundary}--\r\n".encode(),
     ])
     status, raw = http(
@@ -108,10 +127,12 @@ def main() -> int:
 
     with tempfile.TemporaryDirectory() as tmp:
         zip_path = Path(tmp) / "codeguard-fixture.zip"
-        subprocess.run([sys.executable, str(FIXTURE_SCRIPT), "--out", str(zip_path)],
+        starter_path = Path(tmp) / "codeguard-starter.cpp"
+        subprocess.run([sys.executable, str(FIXTURE_SCRIPT), "--out", str(zip_path),
+                        "--starter-out", str(starter_path)],
                        check=True, capture_output=True)
-        job_id = upload(args.gateway, zip_path)
-    print(f"uploaded {zip_path.name} as job {job_id}")
+        job_id = upload(args.gateway, zip_path, starter_path)
+    print(f"uploaded {zip_path.name} with {starter_path.name} as job {job_id}")
 
     # Follow the job to a terminal state
     started, job, timeline = time.monotonic(), {}, []
@@ -131,12 +152,28 @@ def main() -> int:
     data = graphql(args.gateway, RESULT_QUERY, {"id": job_id})
     job, pairs = data["jobStatus"], data["suspiciousPairs"]
     check("progress is 100", job["progress"] == 100, job["progress"])
-    check("the renamed-variable clone is flagged",
-          any({p["fileAName"], p["fileBName"]} == EXPECTED_PAIR for p in pairs),
-          ", ".join(f"{p['fileAName']}↔{p['fileBName']}" for p in pairs))
-    check(f"every pair scores ≥ {THRESHOLD}",
-          bool(pairs) and all(p["similarityScore"] >= THRESHOLD for p in pairs),
-          ", ".join(f"{p['similarityScore']:.2f}" for p in pairs))
+    check(f"{EXPECTED_SUBMISSIONS} submissions of {EXPECTED_FILES} files (a ZIP in the ZIP is one)",
+          (job["totalSubmissions"], job["totalFiles"]) == (EXPECTED_SUBMISSIONS, EXPECTED_FILES),
+          f"{job['totalSubmissions']} submissions, {job['totalFiles']} files")
+    check("the starter code was used", (job["baseCodeFingerprints"] or 0) > 0,
+          f"{job['baseCodeFingerprints']} starter fingerprints, "
+          f"{job['commonFingerprints']} common ones")
+    check("exactly the copy is flagged (not the two students sharing starter code)",
+          [{p["fileAName"], p["fileBName"]} for p in pairs] == EXPECTED_PAIRS,
+          ", ".join(f"{p['fileAName']}↔{p['fileBName']} {p['similarityScore']:.2f}"
+                    for p in pairs) or "no pairs")
+    check("pairs carry containment, shared fingerprints and matched lines",
+          bool(pairs) and all(
+              0 < p["containmentScore"] <= 1 and p["sharedFingerprints"] > 0
+              and 0 < p["matchedLinesA"] <= p["linesA"] and 0 < p["matchedLinesB"] <= p["linesB"]
+              for p in pairs),
+          ", ".join(f"containment {p['containmentScore']:.2f}, {p['sharedFingerprints']} shared, "
+                    f"{p['matchedLinesA']}/{p['linesA']} and {p['matchedLinesB']}/{p['linesB']} "
+                    f"lines" for p in pairs))
+    check("pairs list each submission's files",
+          bool(pairs) and all(p["filesA"] and p["filesB"] for p in pairs),
+          "; ".join(f"{p['fileAName']}: {', '.join(p['filesA'])} / "
+                    f"{p['fileBName']}: {', '.join(p['filesB'])}" for p in pairs))
     check("every pair has a verdict and a report",
           all(p["verdict"] and p["forensicReportKey"] == f"reports/{job_id}/{p['pairId']}.json"
               for p in pairs),
@@ -150,12 +187,18 @@ def main() -> int:
     check("web home page loads", status == 200 and b"Structural Plagiarism Engine" in body, status)
     status, _ = http(f"{args.web}/jobs/{job_id}")
     check("web job page loads", status == 200, status)
-    report_ok = []
+    reports = []
     for pair in pairs:
         status, body = http(f"{args.web}/api/reports/{job_id}/{pair['pairId']}")
-        report_ok.append(status == 200 and json.loads(body).get("pairId") == pair["pairId"])
-    check("every report loads through the web app", bool(pairs) and all(report_ok),
-          f"{sum(report_ok)}/{len(pairs)}")
+        report = json.loads(body) if status == 200 else {}
+        reports.append(report if report.get("pairId") == pair["pairId"] else None)
+    check("every report loads through the web app", bool(pairs) and all(reports),
+          f"{sum(map(bool, reports))}/{len(pairs)}")
+    check("reports hold the matched passages and each submission's document",
+          bool(pairs) and all(
+              r and r.get("matches") and r.get("file_a_diff") and r.get("file_b_diff")
+              for r in reports),
+          "; ".join(f"{len(r.get('matches') or [])} passages" for r in reports if r))
 
     print(f"\n{'all checks passed' if not failures else f'{failures} check(s) failed'}")
     return 1 if failures else 0

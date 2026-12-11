@@ -37,6 +37,11 @@ jobs:
         run: ruff check .
       - name: Unit tests
         run: pytest tests/unit -q
+      # Fails when precision or recall on the labelled classes drops below the
+      # targets in calibration/labels.json
+      - name: Calibration benchmark
+        if: matrix.service == 'hash-worker'
+        run: python scripts/calibrate.py --check
 
   node:
     name: api-gateway + web · lint, typecheck, tests, build
@@ -96,7 +101,7 @@ jobs:
         run: docker compose up -d --wait
       - name: Validate the infrastructure
         run: bash infra/validate.sh
-      - name: Upload a ZIP and follow it to COMPLETE
+      - name: Upload a sample class with its starter code, follow it to COMPLETE
         run: python3 scripts/smoke_test.py
       - name: Container logs
         if: failure()

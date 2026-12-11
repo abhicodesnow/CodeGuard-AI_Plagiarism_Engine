@@ -1,20 +1,20 @@
-"""Similarity of C++ sources: AST tokens → winnowed fingerprints → Jaccard.
+"""C++ source → tokens (ast_engine) → winnowed fingerprints (winnowing).
 
-Covers renamed variables, restructured loops, syntax errors, dissimilar files,
-identical files and empty input. Uses the real ast_engine + winnowing +
-comparator, no mocks.
+The real tree-sitter parser, no mocks.
 """
 
 from __future__ import annotations
 
-from ast_engine import extract_tokens
-from comparator import jaccard
-from winnowing import get_fingerprints
+import random
+import re
 
+import pytest
 
-# ─── Test data ────────────────────────────────────────────────────────
+from ast_engine import extract_tokens, extract_tokens_with_errors, tokenize
+from cpp_samples import ALICE
+from winnowing import fingerprint, get_fingerprints, kgram_hashes, winnow
 
-FILE_A_RENAMED = """\
+RENAMED = """\
 int main() {
     int x = 0;
     for (int i = 0; i < 10; i++) { x += i; }
@@ -22,160 +22,166 @@ int main() {
 }
 """
 
-FILE_B_RENAMED = """\
+RENAMED_TOO = """\
 int main() {
-    int total = 0;
-    for (int counter = 0; counter < 10; counter++) { total += counter; }
+    int total = 7;
+    for (int counter = 3; counter < 99; counter++) { total += counter; }
     return total;
 }
 """
 
-FILE_A_FOR_LOOP = """\
-int sum(int n) {
-    int result = 0;
-    for (int i = 0; i < n; i++) { result += i; }
-    return result;
-}
-"""
-
-FILE_B_WHILE_LOOP = """\
-int sum(int n) {
-    int result = 0;
-    int i = 0;
-    while (i < n) { result += i; i++; }
-    return result;
-}
-"""
-
-FILE_SYNTAX_ERROR = "int main( { return"
-
-FILE_CLASS = """\
-class Matrix {
-public:
-    int rows;
-    int cols;
-    double** data;
-
-    Matrix(int r, int c) : rows(r), cols(c) {
-        data = new double*[rows];
-        for (int i = 0; i < rows; i++) {
-            data[i] = new double[cols];
-        }
-    }
-
-    ~Matrix() {
-        for (int i = 0; i < rows; i++) {
-            delete[] data[i];
-        }
-        delete[] data;
-    }
-
-    double get(int r, int c) { return data[r][c]; }
-    void set(int r, int c, double v) { data[r][c] = v; }
-};
-"""
-
-FILE_PRINTF = """\
-#include <stdio.h>
-
+COMMENTED = """\
+// Sums the numbers below ten.
 int main() {
-    printf("Hello, world!\\n");
-    return 0;
+    int x = 0;  /* the running total */
+    for (int i = 0; i < 10; i++) { x += i; }  // add each one
+    /*
+     * done
+     */
+    return x;
 }
 """
 
 
-# ─── Helper ───────────────────────────────────────────────────────────
+class TestTokens:
+    def test_renaming_identifiers_and_changing_literals_keeps_the_tokens(self) -> None:
+        assert extract_tokens(RENAMED) == extract_tokens(RENAMED_TOO)
 
-def _similarity(source_a: str, source_b: str, k: int = 5, w: int = 4) -> float:
-    """Run the full pipeline on two source strings and return Jaccard similarity.
+    def test_comments_are_not_tokens(self) -> None:
+        assert extract_tokens(COMMENTED) == extract_tokens(RENAMED)
+        assert "comment" not in extract_tokens(COMMENTED)
 
-    Args:
-        source_a: First C++ source string.
-        source_b: Second C++ source string.
-        k: K-gram size for winnowing.
-        w: Window size for winnowing.
+    def test_every_token_has_the_line_it_starts_on(self) -> None:
+        stream = tokenize("int a;\n\nint b; // note\n/* a\n   b */ int c;\n")
+        assert len(stream.types) == len(stream.lines) == len(stream)
+        assert list(zip(stream.types, stream.lines))[1:5] == [
+            ("declaration", 0), ("primitive_type", 0), ("identifier", 0), (";", 0),
+        ]
+        declarations = [line for t, line in zip(stream.types, stream.lines) if t == "declaration"]
+        assert declarations == [0, 2, 4]
 
-    Returns:
-        Jaccard similarity coefficient between the two fingerprint sets.
-    """
-    fp_a = get_fingerprints(extract_tokens(source_a), k=k, w=w)
-    fp_b = get_fingerprints(extract_tokens(source_b), k=k, w=w)
-    return jaccard(fp_a, fp_b)
+    def test_lines_never_go_back(self) -> None:
+        lines = tokenize(ALICE).lines
+        assert lines == sorted(lines)
+        assert lines[-1] == ALICE.count("\n") - 1        # the closing brace of main
 
+    def test_syntax_errors_are_left_out_not_raised(self) -> None:
+        tokens, had_errors = extract_tokens_with_errors("int main( { return")
+        assert had_errors
+        assert isinstance(tokens, list)
+        assert not tokenize(RENAMED).had_errors
 
-# ─── Tests ────────────────────────────────────────────────────────────
+    def test_an_error_does_not_lose_the_rest_of_the_file(self) -> None:
+        # The parser puts everything after the unclosed "(" in an ERROR node
+        broken = RENAMED + "int oops( {\n" + ALICE
+        stream = tokenize(broken)
+        assert stream.had_errors
+        assert "ERROR" not in stream.types
+        alice = get_fingerprints(extract_tokens(ALICE), 12, 6)
+        kept = alice & get_fingerprints(stream.types, 12, 6)
+        assert len(kept) >= 0.8 * len(alice)
 
-class TestRenamedVariables:
-    """Two structurally identical files with all variable names changed."""
+    def test_tokens_the_parser_invented_are_left_out(self) -> None:
+        stream = tokenize("int main() { int x = 1 return x; }")    # no ";" after 1
+        assert stream.had_errors
+        assert stream.types.count(";") == 1
 
-    def test_renamed_variables(self) -> None:
-        sim = _similarity(FILE_A_RENAMED, FILE_B_RENAMED)
-        assert sim >= 0.70, (
-            f"Renamed-variable similarity should be >= 0.70, got {sim:.4f}. "
-            "AST-based tokenisation should be invariant to identifier renaming."
-        )
+    def test_empty_source(self) -> None:
+        stream = tokenize("")
+        assert len(stream) == 0
+        assert not stream.had_errors
+        assert get_fingerprints(stream.types) == set()
 
+    def test_deeply_nested_code_does_not_recurse(self) -> None:
+        depth = 2_000
+        source = "int f(int x) {\n" + "if (x) {\n" * depth + "}\n" * depth + "}\n"
+        stream = tokenize(source)
+        assert not stream.had_errors
+        assert len(stream) > 9 * depth
 
-class TestRestructuredLoop:
-    """A for-loop rewritten as a while-loop with the same logic.
-
-    Uses finer-grained winnowing (k=4, w=2) to detect structural overlap
-    between for/while equivalents — the coarser default (k=5, w=4) is too
-    wide for this subtly restructured pair.
-    """
-
-    def test_restructured_loop(self) -> None:
-        sim = _similarity(FILE_A_FOR_LOOP, FILE_B_WHILE_LOOP, k=4, w=2)
-        assert sim >= 0.40, (
-            f"Restructured-loop similarity should be >= 0.40, got {sim:.4f}. "
-            "Structural overlap between for/while equivalents should be detectable."
-        )
-
-
-class TestSyntaxError:
-    """A file with deliberate syntax errors should not crash the engine."""
-
-    def test_syntax_error_does_not_crash(self) -> None:
-        tokens = extract_tokens(FILE_SYNTAX_ERROR)
-        assert isinstance(tokens, list), (
-            "extract_tokens must return a list even for broken input."
-        )
-        assert len(tokens) >= 0, (
-            "Token count must be non-negative."
-        )
-
-
-class TestCompletelyDissimilar:
-    """A class definition vs a printf-only main — should have low overlap."""
-
-    def test_completely_dissimilar(self) -> None:
-        sim = _similarity(FILE_CLASS, FILE_PRINTF)
-        assert sim < 0.20, (
-            f"Dissimilar files should have similarity < 0.20, got {sim:.4f}. "
-            "A class definition and a printf hello-world share almost no structure."
-        )
+    def test_text_with_lone_surrogates_is_refused(self) -> None:
+        with pytest.raises(UnicodeEncodeError):
+            tokenize("int x = \ud800;")
 
 
-class TestIdenticalFiles:
-    """Same file compared to itself must yield perfect similarity."""
-
-    def test_identical_files(self) -> None:
-        sim = _similarity(FILE_A_RENAMED, FILE_A_RENAMED)
-        assert sim == 1.0, (
-            f"Identical file similarity must be exactly 1.0, got {sim:.4f}."
-        )
+def _random_tokens(rng: random.Random, n: int, alphabet: int = 8) -> list[str]:
+    return [f"t{rng.randrange(alphabet)}" for _ in range(n)]
 
 
-class TestEmptyFile:
-    """Empty input must not crash and must produce empty results."""
+class TestKgramHashes:
+    def test_one_hash_per_kgram(self) -> None:
+        tokens = _random_tokens(random.Random(1), 50)
+        assert len(kgram_hashes(tokens, 5)) == 46
+        assert kgram_hashes(tokens[:4], 5) == []
 
-    def test_empty_file(self) -> None:
-        tokens = extract_tokens("")
-        fingerprints = get_fingerprints(tokens)
-        assert tokens == [], (
-            f"Empty file should produce empty token list, got {tokens}."
-        )
-        assert fingerprints == set(), (
-            f"Empty file should produce empty fingerprint set, got {fingerprints}."
+    def test_rolling_hash_equals_hashing_each_kgram_afresh(self) -> None:
+        tokens = _random_tokens(random.Random(2), 80)
+        rolled = kgram_hashes(tokens, 7)
+        assert rolled == [kgram_hashes(tokens[i:i + 7], 7)[0] for i in range(len(rolled))]
+
+    def test_equal_kgrams_hash_equal_and_order_matters(self) -> None:
+        assert kgram_hashes(["a", "b", "c", "a", "b"], 2)[0] == kgram_hashes(["x", "a", "b"], 2)[1]
+        assert kgram_hashes(["a", "b"], 2) != kgram_hashes(["b", "a"], 2)
+
+    def test_k_must_be_positive(self) -> None:
+        with pytest.raises(ValueError):
+            kgram_hashes(["a"], 0)
+
+
+class TestWinnow:
+    def test_every_window_holds_a_fingerprint(self) -> None:
+        rng = random.Random(3)
+        for _ in range(50):
+            hashes = [rng.randrange(1000) for _ in range(rng.randrange(1, 200))]
+            w = rng.randrange(1, 10)
+            positions = [p for _, p in winnow(hashes, w)]
+            assert positions == sorted(set(positions))
+            for start in range(max(len(hashes) - w + 1, 1)):
+                assert any(start <= p < start + w for p in positions)
+
+    def test_the_rightmost_minimum_is_chosen(self) -> None:
+        assert winnow([5, 1, 3, 1, 4], 5) == [(1, 3)]
+        assert winnow([4, 2, 9, 2, 7, 8], 3) == [(2, 1), (2, 3)]
+
+    def test_w_of_one_keeps_every_hash(self) -> None:
+        assert winnow([3, 1, 2], 1) == [(3, 0), (1, 1), (2, 2)]
+
+    def test_w_must_be_positive(self) -> None:
+        with pytest.raises(ValueError):
+            winnow([1, 2], 0)
+
+    def test_empty(self) -> None:
+        assert winnow([], 4) == []
+
+
+class TestFingerprintGuarantees:
+    """What Schleimer et al. prove for winnowing, on random token sequences."""
+
+    @pytest.mark.parametrize(("k", "w"), [(5, 4), (12, 6)])
+    def test_a_shared_run_of_w_plus_k_minus_1_tokens_shares_a_fingerprint(
+        self, k: int, w: int,
+    ) -> None:
+        rng = random.Random(k * 100 + w)
+        for _ in range(100):
+            run = _random_tokens(rng, w + k - 1, alphabet=20)
+            a = _random_tokens(rng, rng.randrange(0, 40)) + run + _random_tokens(rng, 30)
+            b = _random_tokens(rng, rng.randrange(0, 40)) + run + _random_tokens(rng, 30)
+            assert get_fingerprints(a, k, w) & get_fingerprints(b, k, w)
+
+    def test_no_match_shorter_than_k(self) -> None:
+        a = ["a", "b"] * 30          # k-grams "aba…" / "bab…"
+        b = ["a", "c"] * 30          # k-grams "aca…" / "cac…"
+        assert not get_fingerprints(a, 3, 2) & get_fingerprints(b, 3, 2)
+
+    def test_positions_point_at_their_kgram(self) -> None:
+        tokens = extract_tokens(ALICE)
+        hashes = kgram_hashes(tokens, 12)
+        for h, pos in fingerprint(tokens, 12, 6):
+            assert hashes[pos] == h
+
+    def test_a_renamed_copy_has_the_same_fingerprints(self) -> None:
+        renamed = re.sub(r"\b(values|total|count|limit|sum|data)\b", lambda m: m[0] + "_2", ALICE)
+        assert renamed != ALICE
+        assert get_fingerprints(extract_tokens(renamed), 12, 6) == get_fingerprints(
+            extract_tokens(ALICE), 12, 6,
         )

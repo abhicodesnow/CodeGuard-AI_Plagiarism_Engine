@@ -1,7 +1,7 @@
 /**
  * Root resolvers for the Codeguard API Gateway.
  *
- * - Mutation.uploadSubmissions: ZIP → MinIO → Redis PENDING → Kafka JOB_CREATED → 202
+ * - Mutation.uploadSubmissions: ZIP (+ starter code) → MinIO → Redis PENDING → Kafka JOB_CREATED → 202
  * - Query.jobStatus: Redis HGETALL
  * - Query.suspiciousPairs: Redis LRANGE pair IDs
  * - Subscription.jobStatusUpdated: current status, then live events, until COMPLETE/FAILED
@@ -33,7 +33,8 @@ function toInt(value: string | undefined): number | null {
 }
 
 const UploadInputSchema = z.object({
-  similarityThreshold: z.number().min(0).max(1).default(0.70),
+  // Left out (or null): the hash worker's default threshold applies
+  similarityThreshold: z.number().min(0).max(1).nullish(),
   label: z.string().max(200).optional(),
 });
 
@@ -45,7 +46,7 @@ export const resolvers = {
   Mutation: {
     uploadSubmissions: async (
       _parent: unknown,
-      { input }: { input?: { similarityThreshold?: number; label?: string } },
+      { input }: { input?: { similarityThreshold?: number | null; label?: string } },
       context: CodeguardContext,
     ) => {
       // ── 1. Validate input ───────────────────────────────────────────────
@@ -81,6 +82,7 @@ export const resolvers = {
       }
 
       const jobId = uploadResult.jobId;
+      const baseCodeKey = uploadResult.baseCode?.objectKey;
 
       // ── 3. Initialize Redis state BEFORE Kafka produce ────────────────
       // Guarantees: any subscriber polling immediately sees PENDING, not 404
@@ -104,7 +106,8 @@ export const resolvers = {
           submissionZipKey:    uploadResult.objectKey,
           submittedAt:         new Date().toISOString(),
           fileCount:           -1,    // Unknown until worker unzips
-          similarityThreshold,
+          ...(similarityThreshold != null ? { similarityThreshold } : {}),
+          ...(baseCodeKey ? { baseCodeKey } : {}),
           label,
         });
       } catch (err) {
@@ -124,9 +127,10 @@ export const resolvers = {
         );
       }
 
-      uploadResult.claimed = true;   // the job owns the ZIP now
+      uploadResult.claimed = true;   // the job owns the ZIP (and the starter code) now
       console.log(
-        `[mutation] Upload complete | job=${jobId} | key=${uploadResult.objectKey} | size=${uploadResult.sizeBytes}`,
+        `[mutation] Upload complete | job=${jobId} | key=${uploadResult.objectKey} | size=${uploadResult.sizeBytes}` +
+        (baseCodeKey ? ` | starter code=${baseCodeKey}` : ''),
       );
 
       // ── 5. Return 202-equivalent response ─────────────────────────────
@@ -160,11 +164,13 @@ export const resolvers = {
         updatedAt: record.updated_at,
         createdAt: record.created_at ?? null,
         label:     record.label ?? null,
-        suspiciousPairCount: toInt(record.pairs_total),
-        pairsAnalyzed:       toInt(record.pairs_done),
-        totalFiles:          toInt(record.total_files),
-        skippedFiles:        toInt(record.skipped_files),
-        candidatePairs:      toInt(record.candidate_pairs),
+        suspiciousPairCount:  toInt(record.pairs_total),
+        pairsAnalyzed:        toInt(record.pairs_done),
+        totalSubmissions:     toInt(record.total_submissions),
+        totalFiles:           toInt(record.total_files),
+        skippedFiles:         toInt(record.skipped_files),
+        baseCodeFingerprints: toInt(record.base_fingerprints),
+        commonFingerprints:   toInt(record.common_fingerprints),
       };
     },
 
@@ -175,15 +181,23 @@ export const resolvers = {
     ) => {
       const pairs = await getJobPairDetails(jobId);
       return pairs.map((pair) => ({
-        pairId:            pair.pairId,
+        pairId:             pair.pairId,
         jobId,
-        fileAName:         pair.fileAName,
-        fileBName:         pair.fileBName,
-        similarityScore:   pair.similarityScore,
-        verdict:           pair.verdict,
-        confidence:        pair.confidence,
-        forensicReportKey: pair.reportKey,
-        needsReview:       pair.needsReview,
+        fileAName:          pair.fileAName,
+        fileBName:          pair.fileBName,
+        similarityScore:    pair.similarityScore,
+        containmentScore:   pair.containmentScore,
+        sharedFingerprints: pair.sharedFingerprints,
+        filesA:             pair.filesA,
+        filesB:             pair.filesB,
+        linesA:             pair.linesA,
+        linesB:             pair.linesB,
+        matchedLinesA:      pair.matchedLinesA,
+        matchedLinesB:      pair.matchedLinesB,
+        verdict:            pair.verdict,
+        confidence:         pair.confidence,
+        forensicReportKey:  pair.reportKey,
+        needsReview:        pair.needsReview,
       }));
     },
   },

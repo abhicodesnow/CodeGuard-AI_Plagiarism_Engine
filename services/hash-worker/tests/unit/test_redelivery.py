@@ -19,6 +19,7 @@ from kafka.structs import OffsetAndMetadata, TopicPartition
 
 from handler import WorkerConfig, handle_job_created
 from kafka_client import HashWorkerKafkaClient, KafkaConfig
+from cpp_samples import CLASS
 from minio_client import ZipEntry
 
 PAYLOAD = {"jobId": "job-1", "objectKey": "submissions/job-1.zip"}
@@ -105,11 +106,11 @@ def _state(*, handed_off: bool = False, attempt: int = 1) -> MagicMock:
 
 
 def _minio() -> MagicMock:
+    """Serves the sample class, in which one pair is flagged."""
     minio = MagicMock()
-    code = "int f(int n) { int s = 0; for (int i = 0; i < n; i++) s += i * i; return s; }"
     minio.stream_cpp_files.return_value = iter([
-        ZipEntry(filename="a.cpp", source_code=code, size_bytes=len(code)),
-        ZipEntry(filename="b.cpp", source_code=code.replace("s", "t"), size_bytes=len(code)),
+        ZipEntry(filename=path, source_code=source, size_bytes=len(source))
+        for path, source in CLASS.items()
     ])
     return minio
 
@@ -131,9 +132,9 @@ class TestHandlerRedelivery:
         order.attach_mock(kafka.produce_job_complete, "produce_job_complete")
         order.attach_mock(state.mark_handed_off, "mark_handed_off")
         asyncio.run(handle_job_created(
-            dict(PAYLOAD), kafka=kafka, state=state, minio=_minio(),
-            config=WorkerConfig(threshold=0.0),
+            dict(PAYLOAD), kafka=kafka, state=state, minio=_minio(), config=WorkerConfig(),
         ))
+        assert kafka.produce_suspicious_pair.call_count == 1
         assert [c[0] for c in order.mock_calls] == ["produce_job_complete", "mark_handed_off"]
 
     def test_failed_run_is_not_marked_handed_off(self) -> None:
@@ -160,8 +161,7 @@ class TestHandlerRedelivery:
     def test_retry_says_which_attempt_it_is(self) -> None:
         state = _state(attempt=2)
         asyncio.run(handle_job_created(
-            dict(PAYLOAD), kafka=MagicMock(), state=state, minio=_minio(),
-            config=WorkerConfig(threshold=0.0),
+            dict(PAYLOAD), kafka=MagicMock(), state=state, minio=_minio(), config=WorkerConfig(),
         ))
         first = state.update_status.call_args_list[0]
         assert first.kwargs["message"] == "Streaming ZIP from MinIO (attempt 2)"

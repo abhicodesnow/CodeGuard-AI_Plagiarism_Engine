@@ -1,7 +1,9 @@
 """Kafka message handler — glue layer between infra and algorithm.
 
 Receives a ``JOB_CREATED`` event payload and runs the hash stage:
-    validate → extract → parse → hash → compare → persist → publish
+    validate → extract → group into submissions → fingerprint
+             → filter (starter code, common code) → score every pair
+             → persist → publish
 
 The pipeline itself (:func:`run_hash_stage`) is shared with the CLI in
 ``main.py``; the two differ only in how the job is finished:
@@ -13,7 +15,7 @@ The pipeline itself (:func:`run_hash_stage`) is shared with the CLI in
 * CLI mode marks the job ``COMPLETE`` itself (no AI stage).
 
 This module imports from both infrastructure (kafka_client, state, minio_client)
-and algorithm modules (pipeline, lsh_index, comparator) — that is expected.
+and the algorithm (pipeline) — that is expected.
 """
 
 from __future__ import annotations
@@ -48,10 +50,15 @@ def _ensure_shared_on_path() -> None:
 
 _ensure_shared_on_path()
 
-from comparator import compare_candidates  # noqa: E402
-from lsh_index import LSHIndex  # noqa: E402
 from minio_client import MinIOClient, ZipLimits, ZipRejected, ZipReport  # noqa: E402
-from pipeline import process_batch  # noqa: E402
+from pipeline import (  # noqa: E402
+    DEFAULT_THRESHOLD,
+    DetectionParams,
+    FlaggedPair,
+    build_submissions,
+    compare_submissions,
+    flag_pairs,
+)
 from schemas import (  # noqa: E402
     AI_PROGRESS_START,
     SuspiciousPairEvent,
@@ -67,6 +74,12 @@ logger = logging.getLogger("codeguard.handler")
 # How long to wait for Kafka to acknowledge the suspicious-pair messages.
 _PRODUCE_TIMEOUT_SECONDS = 30.0
 
+# A pair's event carries at most this many matching passages (its longest);
+# matchedLinesA/B still count all of them.
+MAX_MATCHES_PER_PAIR = 200
+
+_SOURCE_KINDS = ".cpp .cc .cxx .c .h .hpp"
+
 
 @dataclass
 class WorkerConfig:
@@ -74,31 +87,38 @@ class WorkerConfig:
 
     bucket: str = "codeguard-submissions"
     reports_bucket: str = "codeguard-reports"
-    threshold: float = 0.6
-    lsh_threshold: float = 0.5
-    lsh_num_perm: int = 128
+    threshold: float = DEFAULT_THRESHOLD
     max_file_bytes: int = 500_000
+    # More submissions than this in one upload fails the job.
+    max_submissions: int = 5_000
     # Attempts at one job (in-process retries and crash restarts) before it is
     # failed and dead-lettered, so a job that kills the worker can't block the queue.
     max_job_attempts: int = 5
-    # Winnowing: k-gram size and window (in tokens)
-    winnow_k: int = 5
-    winnow_w: int = 4
+    params: DetectionParams = dataclasses.field(default_factory=DetectionParams)
     zip_limits: ZipLimits = dataclasses.field(default_factory=ZipLimits)
 
     @classmethod
     def from_env(cls) -> WorkerConfig:
-        """Build config from environment variables with sensible defaults."""
+        """Build config from environment variables with sensible defaults.
+
+        Raises:
+            ValueError: a detection setting is out of range.
+        """
+        d = DetectionParams()
         return cls(
             bucket=os.getenv("MINIO_BUCKET_SUBMISSIONS", "codeguard-submissions"),
             reports_bucket=os.getenv("MINIO_BUCKET_REPORTS", "codeguard-reports"),
-            threshold=float(os.getenv("SUSPICIOUS_PAIR_THRESHOLD", "0.6")),
-            lsh_threshold=float(os.getenv("LSH_THRESHOLD", "0.5")),
-            lsh_num_perm=int(os.getenv("LSH_NUM_PERM", "128")),
+            threshold=float(os.getenv("SUSPICIOUS_PAIR_THRESHOLD", str(DEFAULT_THRESHOLD))),
             max_file_bytes=int(os.getenv("MAX_FILE_BYTES", "500000")),
+            max_submissions=int(os.getenv("MAX_SUBMISSIONS", "5000")),
             max_job_attempts=int(os.getenv("MAX_JOB_ATTEMPTS", "5")),
-            winnow_k=int(os.getenv("WINNOW_K", "5")),
-            winnow_w=int(os.getenv("WINNOW_W", "4")),
+            params=DetectionParams(
+                k=int(os.getenv("WINNOW_K", str(d.k))),
+                w=int(os.getenv("WINNOW_W", str(d.w))),
+                common_fraction=float(os.getenv("COMMON_CODE_FRACTION", str(d.common_fraction))),
+                common_minimum=int(os.getenv("COMMON_CODE_MIN_SUBMISSIONS", str(d.common_minimum))),
+                min_shared=int(os.getenv("MIN_SHARED_FINGERPRINTS", str(d.min_shared))),
+            ),
             zip_limits=ZipLimits.from_env(),
         )
 
@@ -109,23 +129,30 @@ class HashStageResult:
 
     job_id: str
     pairs: list[SuspiciousPairEvent]
+    submissions: int
     files_parsed: int
     skipped: list[str]
-    candidate_pairs: int
+    compared_pairs: int                 # pairs sharing a fingerprint, all scored exactly
     total_possible_pairs: int
+    base_fingerprints: int | None       # None: no starter code
+    common_fingerprints: int
     elapsed_seconds: float
     result_key: str
     fallback_decoded: list[str] = dataclasses.field(default_factory=list)
 
     def status_fields(self) -> dict[str, object]:
         """Stats written into the ``job:{jobId}:status`` hash."""
-        return {
-            "total_files":     self.files_parsed,
-            "skipped_files":   len(self.skipped),
-            "candidate_pairs": self.candidate_pairs,
-            "pairs_total":     len(self.pairs),
-            "pairs_done":      0,
+        fields: dict[str, object] = {
+            "total_files":         self.files_parsed,
+            "total_submissions":   self.submissions,
+            "skipped_files":       len(self.skipped),
+            "common_fingerprints": self.common_fingerprints,
+            "pairs_total":         len(self.pairs),
+            "pairs_done":          0,
         }
+        if self.base_fingerprints is not None:
+            fields["base_fingerprints"] = self.base_fingerprints
+        return fields
 
 
 def resolve_threshold(raw: object, default: float) -> float:
@@ -143,6 +170,69 @@ def resolve_threshold(raw: object, default: float) -> float:
     return value
 
 
+def _fail(state: JobStateManager, job_id: str, message: str) -> None:
+    state.update_status(job_id, JobStatus.FAILED, progress=0, message=message)
+
+
+def read_starter_code(
+    *,
+    job_id: str,
+    bucket: str,
+    base_key: str,
+    state: JobStateManager,
+    minio: MinIOClient,
+    config: WorkerConfig,
+) -> dict[str, str]:
+    """The starter code's C/C++ files: a ZIP (read like the submissions) or one file.
+
+    Raises:
+        ValueError: rejected, or no C/C++ source in it (the job is FAILED first).
+    """
+    try:
+        if base_key.lower().endswith(".zip"):
+            files = {
+                entry.filename: entry.source_code
+                for entry in minio.stream_cpp_files(
+                    bucket, base_key,
+                    max_file_bytes=config.max_file_bytes, limits=config.zip_limits,
+                )
+            }
+        else:
+            entry = minio.read_source(bucket, base_key, max_file_bytes=config.max_file_bytes)
+            files = {entry.filename: entry.source_code}
+    except ZipRejected as exc:
+        _fail(state, job_id, f"Starter code rejected: {exc}")
+        raise
+    if not files:
+        message = f"The starter code ZIP has no C/C++ source files ({_SOURCE_KINDS})"
+        _fail(state, job_id, message)
+        raise ValueError(f"{message}: {bucket}/{base_key}")
+    return files
+
+
+def pair_event(job_id: str, flagged: FlaggedPair) -> SuspiciousPairEvent:
+    """The SUSPICIOUS_PAIR event of a flagged pair of submissions."""
+    longest = sorted(flagged.matches, key=lambda m: m.a_end - m.a_start, reverse=True)
+    kept = sorted(longest[:MAX_MATCHES_PER_PAIR], key=lambda m: (m.a_start, m.b_start))
+    return SuspiciousPairEvent.create(
+        job_id=job_id,
+        file_a=flagged.a.name,
+        file_b=flagged.b.name,
+        score=flagged.similarity,
+        fp_size_a=flagged.size_a,
+        fp_size_b=flagged.size_b,
+        containment=flagged.containment,
+        shared=flagged.shared,
+        files_a=flagged.a.files,
+        files_b=flagged.b.files,
+        lines_a=flagged.a.line_count,
+        lines_b=flagged.b.line_count,
+        matched_lines_a=flagged.matched_lines_a,
+        matched_lines_b=flagged.matched_lines_b,
+        matches=[m.as_event() for m in kept],
+    )
+
+
 def run_hash_stage(
     *,
     job_id: str,
@@ -153,19 +243,25 @@ def run_hash_stage(
     minio: MinIOClient,
     config: WorkerConfig,
     attempt: int = 1,
+    base_key: str | None = None,
 ) -> HashStageResult:
-    """Run extraction → parsing → fingerprinting → comparison for one job.
+    """Run extraction → grouping → fingerprinting → comparison for one job.
 
-    On return, the result summary is in MinIO, the sources of every flagged file
-    are in the reports bucket, and the pair list + metadata are in Redis. The
-    job is left in ``COMPARING``; the caller decides how to finish it.
+    *base_key* is the starter code (a ZIP or one source file in *bucket*):
+    its fingerprints are removed from every submission.
+
+    On return, the result summary is in MinIO, the document of every flagged
+    submission is in the reports bucket, and the pair list + metadata are in
+    Redis. The job is left in ``COMPARING``; the caller decides how to finish it.
 
     Raises:
-        ValueError: unusable input (rejected ZIP, no C/C++ files, fewer than 2
-            parseable files). The job status is set to ``FAILED`` before raising.
+        ValueError: unusable input (rejected ZIP or starter code, no C/C++
+            files, fewer than 2 submissions or too many). The job status is
+            set to ``FAILED`` before raising.
         Exception: infrastructure errors propagate (the caller marks FAILED).
     """
     t_start = time.perf_counter()
+    params = config.params
 
     # ── Extract ──────────────────────────────────────────────────────
     state.update_status(
@@ -184,86 +280,116 @@ def run_hash_stage(
         ):
             files[entry.filename] = entry.source_code
     except ZipRejected as exc:
-        state.update_status(job_id, JobStatus.FAILED, progress=0, message=f"ZIP rejected: {exc}")
+        _fail(state, job_id, f"ZIP rejected: {exc}")
         raise
 
     if not files:
-        message = "No C/C++ source files (.cpp .cc .cxx .c .h .hpp) found in ZIP"
+        message = f"No C/C++ source files ({_SOURCE_KINDS}) found in ZIP"
         if zip_report.skipped:
             message += f" ({len(zip_report.skipped)} skipped: {zip_report.skipped[0]})"
-        state.update_status(job_id, JobStatus.FAILED, progress=0, message=message)
+        _fail(state, job_id, message)
         raise ValueError(f"No C/C++ files in ZIP: {bucket}/{zip_key}")
 
-    # ── Parse + fingerprint ──────────────────────────────────────────
+    base_files = None
+    if base_key:
+        base_files = read_starter_code(
+            job_id=job_id, bucket=bucket, base_key=base_key,
+            state=state, minio=minio, config=config,
+        )
+
+    # ── Group into submissions, parse + fingerprint ──────────────────
     state.update_status(
         job_id, JobStatus.PARSING, progress=10,
         message=f"Parsing {len(files)} files",
     )
-    batch = process_batch(
-        files, k=config.winnow_k, w=config.winnow_w, max_bytes=config.max_file_bytes,
+    submissions, parse_skipped, parsed = build_submissions(
+        files, k=params.k, w=params.w, max_bytes=config.max_file_bytes,
     )
-    skipped = zip_report.skipped + batch.skipped
+    skipped = zip_report.skipped + parse_skipped
+    n = len(submissions)
 
-    if batch.processed < 2:
-        state.update_status(
-            job_id, JobStatus.FAILED, progress=0,
-            message=(
-                f"Need at least 2 parseable C/C++ files to compare; got {batch.processed} "
-                f"({len(skipped)} skipped)"
-            ),
-        )
-        raise ValueError(f"Fewer than 2 parseable files in {bucket}/{zip_key}")
+    if n < 2:
+        _fail(state, job_id, (
+            f"Need at least 2 submissions to compare; found {n} ({parsed} files parsed, "
+            f"{len(skipped)} skipped). Each top-level folder, ZIP or file in the upload is "
+            "one submission."
+        ))
+        raise ValueError(f"Fewer than 2 submissions in {bucket}/{zip_key}")
+    if n > config.max_submissions:
+        _fail(state, job_id, (
+            f"The ZIP holds {n} submissions; at most {config.max_submissions} can be "
+            "compared in one job"
+        ))
+        raise ValueError(f"Too many submissions ({n}) in {bucket}/{zip_key}")
 
-    hashing_message = f"{batch.processed} files fingerprinted, {len(skipped)} skipped"
+    hashing_message = f"{n} submissions ({parsed} files) fingerprinted, {len(skipped)} skipped"
     if zip_report.fallback_decoded:
         hashing_message += f", {len(zip_report.fallback_decoded)} read as Windows-1252"
-    state.update_status(
-        job_id, JobStatus.HASHING, progress=40, message=hashing_message,
-    )
+    state.update_status(job_id, JobStatus.HASHING, progress=40, message=hashing_message)
 
-    # ── Compare: LSH pre-filter, then exact Jaccard ──────────────────
-    total_possible = batch.processed * (batch.processed - 1) // 2
-    lsh = LSHIndex(threshold=config.lsh_threshold, num_perm=config.lsh_num_perm)
-    candidates = lsh.get_all_candidates(batch.fingerprints)
-
+    # ── Compare: filter, then score every pair exactly ───────────────
+    total_possible = n * (n - 1) // 2
     state.update_status(
         job_id, JobStatus.COMPARING, progress=55,
-        message=f"Comparing {len(candidates)} candidate pairs (of {total_possible} possible)",
+        message=(
+            f"Comparing all {total_possible} pairs of submissions"
+            + (" (starter code removed)" if base_files else "")
+        ),
     )
-
-    flagged = compare_candidates(candidates, batch.fingerprints, threshold=threshold)
-    pairs = [
-        SuspiciousPairEvent.create(
-            job_id=job_id,
-            file_a=pair.file_a,
-            file_b=pair.file_b,
-            score=pair.similarity,
-            fp_size_a=len(batch.fingerprints.get(pair.file_a, ())),
-            fp_size_b=len(batch.fingerprints.get(pair.file_b, ())),
-        )
-        for pair in flagged
-    ]
-    pairs.sort(key=lambda p: p.similarityScore, reverse=True)
+    analysis = compare_submissions(
+        submissions, params=params, base_files=base_files, skipped=skipped, files_parsed=parsed,
+    )
+    flagged = flag_pairs(analysis, threshold)
+    pairs = [pair_event(job_id, f) for f in flagged]
 
     # ── Persist ──────────────────────────────────────────────────────
-    # Sources of flagged files go to the reports bucket for the ai-worker.
-    source_keys: dict[str, str] = {}
+    # Documents of flagged submissions go to the reports bucket for the
+    # ai-worker and the side-by-side view.
+    by_name = {sub.name: sub for sub in submissions}
+    stored: set[str] = set()
     for p in pairs:
-        source_keys.setdefault(p.fileAName, p.fileAObjectKey)
-        source_keys.setdefault(p.fileBName, p.fileBObjectKey)
-    for name, object_key in source_keys.items():
-        minio.put_text(config.reports_bucket, object_key, files[name])
+        for name, object_key in ((p.fileAName, p.fileAObjectKey), (p.fileBName, p.fileBObjectKey)):
+            if name not in stored:
+                minio.put_text(config.reports_bucket, object_key, by_name[name].document)
+                stored.add(name)
 
+    filters = analysis.filters
     elapsed = time.perf_counter() - t_start
     key = results_key(job_id)
     minio.put_json(bucket=bucket, object_key=key, data={
         "jobId":              job_id,
         "threshold":          threshold,
-        "totalFiles":         batch.processed,
+        "settings": {
+            "k": params.k,
+            "w": params.w,
+            "commonCodeFraction": params.common_fraction,
+            "commonCodeMinSubmissions": params.common_minimum,
+            "minSharedFingerprints": params.min_shared,
+        },
+        "totalSubmissions":   n,
+        "totalFiles":         parsed,
+        "submissions": [
+            {
+                "name": sub.name,
+                "files": sub.files,
+                "tokens": sub.token_count,
+                "fingerprints": len(analysis.sets[i]),
+                "filesWithSyntaxErrors": sub.syntax_error_files,
+            }
+            for i, sub in enumerate(submissions)
+        ],
         "skipped":            skipped,
         "decodedAsWindows1252": zip_report.fallback_decoded,
+        "starterCode": None if base_files is None else {
+            "files": sorted(base_files),
+            "fingerprints": filters.base_fingerprints,
+        },
+        "commonCode": {
+            "maxSubmissions": filters.common_limit,
+            "fingerprints": filters.common_fingerprints,
+        },
         "suspiciousPairs":    [dataclasses.asdict(p) for p in pairs],
-        "lshCandidates":      len(candidates),
+        "comparedPairs":      len(analysis.scores),
         "totalPossiblePairs": total_possible,
         "elapsedSeconds":     round(elapsed, 3),
         "completedAt":        datetime.now(timezone.utc).isoformat(),
@@ -272,20 +398,24 @@ def run_hash_stage(
     state.store_pairs(job_id, [dataclasses.asdict(p) for p in pairs])
 
     logger.info(
-        "[handler] Hash stage done | jobId=%s | files=%d | skipped=%d | candidates=%d | "
-        "pairs=%d | threshold=%.2f | elapsed=%.3fs",
-        job_id, batch.processed, len(skipped), len(candidates),
-        len(pairs), threshold, elapsed,
+        "[handler] Hash stage done | jobId=%s | submissions=%d | files=%d | skipped=%d | "
+        "starter=%s | common=%d | pairs=%d | threshold=%.2f | elapsed=%.3fs",
+        job_id, n, parsed, len(skipped),
+        "no" if filters.base_fingerprints is None else filters.base_fingerprints,
+        filters.common_fingerprints, len(pairs), threshold, elapsed,
     )
 
     return HashStageResult(
         job_id=job_id,
         pairs=pairs,
-        files_parsed=batch.processed,
+        submissions=n,
+        files_parsed=parsed,
         skipped=skipped,
         fallback_decoded=zip_report.fallback_decoded,
-        candidate_pairs=len(candidates),
+        compared_pairs=len(analysis.scores),
         total_possible_pairs=total_possible,
+        base_fingerprints=filters.base_fingerprints,
+        common_fingerprints=filters.common_fingerprints,
         elapsed_seconds=elapsed,
         result_key=key,
     )
@@ -294,9 +424,14 @@ def run_hash_stage(
 def mark_complete_without_ai(state: JobStateManager, result: HashStageResult) -> None:
     """Finish a job that will not go through AI analysis."""
     if result.pairs:
-        message = f"Complete: {len(result.pairs)} suspicious pairs in {result.files_parsed} files"
+        message = (
+            f"Complete: {len(result.pairs)} suspicious pairs among {result.submissions} submissions"
+        )
     else:
-        message = f"Complete: no suspicious pairs among {result.files_parsed} files"
+        message = (
+            f"Complete: no suspicious pairs among {result.submissions} submissions "
+            f"({result.files_parsed} files)"
+        )
     state.update_status(
         result.job_id, JobStatus.COMPLETE, progress=100,
         message=message, extra=result.status_fields(),
@@ -318,6 +453,8 @@ async def handle_job_created(
         objectKey            str   ZIP key in MinIO (falls back to submissionZipKey)
         bucketName           str   optional, defaults to config.bucket
         similarityThreshold  float optional, defaults to config.threshold
+        baseCodeKey          str   optional: starter code in the same bucket, a ZIP
+                                   (``.zip``) or one source file
 
     Error handling:
         - ``ValueError`` (bad payload, unusable ZIP) → re-raised; the Kafka
@@ -344,6 +481,9 @@ async def handle_job_created(
     if not bucket or not isinstance(bucket, str):
         bucket = config.bucket
     threshold = resolve_threshold(payload.get("similarityThreshold"), config.threshold)
+    base_key = payload.get("baseCodeKey")
+    if base_key is not None and not isinstance(base_key, str):
+        raise ValueError("Payload field baseCodeKey must be a string")
 
     if state.is_handed_off(job_id):
         logger.info(
@@ -362,14 +502,16 @@ async def handle_job_created(
         raise ValueError(message)
 
     logger.info(
-        "[handler] Processing JOB_CREATED | jobId=%s | key=%s/%s | threshold=%.2f | attempt=%d",
-        job_id, bucket, zip_key, threshold, attempt,
+        "[handler] Processing JOB_CREATED | jobId=%s | key=%s/%s | starter=%s | "
+        "threshold=%.2f | attempt=%d",
+        job_id, bucket, zip_key, base_key or "-", threshold, attempt,
     )
 
     try:
         result = run_hash_stage(
             job_id=job_id, bucket=bucket, zip_key=zip_key, threshold=threshold,
             state=state, minio=minio, config=config, attempt=attempt,
+            base_key=base_key or None,
         )
 
         if not result.pairs:

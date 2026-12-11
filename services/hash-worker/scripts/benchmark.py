@@ -1,213 +1,171 @@
 """
-Codeguard detection benchmark — N = 500 synthetic C++ files with planted clones.
+Codeguard scale benchmark — N synthetic C++ submissions with planted clones.
 
 Usage (from services/hash-worker):
-    python scripts/benchmark.py [--n 500] [--threshold 0.6] [--num-perm 128]
+    python scripts/benchmark.py [--n 500] [--threshold 0.40]
 
-Tradeoff notes:
-  - num_perm=128: Good balance between accuracy and speed.  Increasing to
-    256 improves recall by ~2% but doubles MinHash build time.
-  - threshold=0.5 for LSH: Intentionally lower than the final comparison
-    threshold (0.6) to ensure high recall — LSH is a pre-filter, not a
-    final classifier.  False positives are cheap (filtered by exact Jaccard);
-    false negatives are expensive (missed plagiarism).
-  - k=5, w=4: Winnowing parameters from Phase 0 — tuned for C++ AST tokens.
+Every file is a submission of its own (they sit at the top level of the
+"upload"): random programs, and 20 of them copied with every name changed.
+The benchmark times each stage of the pipeline and checks that exactly the
+planted copies are flagged. Every pair of submissions is scored exactly, with
+one sparse matrix product. How well real copies are told from independent work
+is measured by scripts/calibrate.py instead.
 """
 
 from __future__ import annotations
 
 import argparse
 import random
-import string
+import re
 import sys
+import time
 from pathlib import Path
 
 # The worker's modules live one directory up (installed or not).
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from comparator import compare_candidates  # noqa: E402
-from lsh_index import LSHIndex  # noqa: E402
-from pipeline import process_batch  # noqa: E402
+from pipeline import (  # noqa: E402
+    DEFAULT_THRESHOLD,
+    DetectionParams,
+    build_submissions,
+    compare_submissions,
+    flag_pairs,
+)
 
 
 def generate_cpp(seed: int, variant: int = 0) -> tuple[str, str]:
-    """Generate a synthetic C++ file.
+    """A synthetic C++ submission: ``(file name, source)``.
 
-    Args:
-        seed: Random seed for reproducibility.
-        variant:
-            0 = original
-            1 = renamed variables (high similarity to variant 0)
-            2 = completely different (low similarity to variant 0)
-
-    Returns:
-        Tuple of (filename, source_code).
+    variant 0 is a random program, variant 1 the same program with every name
+    changed (a planted clone of variant 0), variant 2 an unrelated random program.
     """
-    rng = random.Random(seed)
-
     if variant == 0:
-        vars_ = [
-            "".join(rng.choices(string.ascii_lowercase, k=5)) for _ in range(5)
-        ]
-        limit = rng.randint(10, 100)
-        init_val = rng.randint(0, 50)
-        filename = f"orig_{seed:04d}.cpp"
-        source = f"""\
-int compute_{seed}(int n) {{
-    int {vars_[0]} = {init_val};
-    for (int {vars_[1]} = 0; {vars_[1]} < {limit}; {vars_[1]}++) {{
-        {vars_[0]} += {vars_[1]} * {vars_[1]};
-        if ({vars_[1]} % 2 == 0) {{
-            {vars_[0]} -= {vars_[1]};
-        }}
-    }}
-    int {vars_[2]} = {vars_[0]} + n;
-    for (int {vars_[3]} = 0; {vars_[3]} < n; {vars_[3]}++) {{
-        {vars_[2]} += {vars_[3]};
-    }}
-    return {vars_[2]};
-}}
-"""
-        return filename, source
+        return f"orig_{seed:04d}.cpp", random_program(random.Random(seed))
+    if variant == 1:
+        renamed = re.sub(
+            r"\b([pvgf])(\d+)\b",
+            lambda m: f"{'xyzw'['pvgf'.index(m.group(1))]}_{m.group(2)}_{seed}",
+            random_program(random.Random(seed)),
+        )
+        return f"clone_{seed:04d}.cpp", renamed
+    return f"diff_{seed:04d}.cpp", random_program(random.Random(seed + 10_000))
 
-    elif variant == 1:
-        # Same structure, different variable names
-        vars_ = [
-            "".join(rng.choices(string.ascii_lowercase, k=5)) for _ in range(5)
-        ]
-        limit = rng.randint(10, 100)
-        init_val = rng.randint(0, 50)
-        # Re-generate with different names but same structure
-        new_vars = [f"var_{chr(ord('a') + i)}_{seed}" for i in range(5)]
-        filename = f"clone_{seed:04d}.cpp"
-        source = f"""\
-int compute_{seed}(int n) {{
-    int {new_vars[0]} = {init_val};
-    for (int {new_vars[1]} = 0; {new_vars[1]} < {limit}; {new_vars[1]}++) {{
-        {new_vars[0]} += {new_vars[1]} * {new_vars[1]};
-        if ({new_vars[1]} % 2 == 0) {{
-            {new_vars[0]} -= {new_vars[1]};
-        }}
-    }}
-    int {new_vars[2]} = {new_vars[0]} + n;
-    for (int {new_vars[3]} = 0; {new_vars[3]} < n; {new_vars[3]}++) {{
-        {new_vars[2]} += {new_vars[3]};
-    }}
-    return {new_vars[2]};
-}}
-"""
-        return filename, source
 
-    else:
-        # Generate structurally diverse files based on seed
-        rng2 = random.Random(seed + 10_000)
-        
-        # A list of diverse structural snippets
-        snippets = [
-            "for (int i = 0; i < 10; i++) { int x = i * i; }",
-            "int y = 0; while (y < 5) { y++; }",
-            "if (true) { int z = 1; } else { int z = 2; }",
-            "try { int a = 1; } catch (...) { int b = 2; }",
-            "switch (1) { case 1: break; default: break; }",
-            "struct Point { int x; int y; };",
-            "enum Color { RED, GREEN, BLUE };",
-            "template <typename T> T max(T a, T b) { return a > b ? a : b; }",
-            "int* p = new int[10]; delete[] p;",
-            "auto lambda = [](int x) { return x + 1; };"
-        ]
-        
-        # Pick a random subset and shuffle
-        k = rng2.randint(2, len(snippets))
-        chosen = rng2.sample(snippets, k)
-        
-        filename = f"diff_{seed:04d}.cpp"
-        source = f"""\
-#include <iostream>
+_BINARY = ("+", "-", "*", "/", "%", "<", ">", "<=", ">=", "==", "!=", "&&", "||", "&", "|", "^")
+_ASSIGN = ("=", "+=", "-=", "*=", "/=")
 
-{chr(10).join(chosen)}
 
-void run_{seed}() {{
-    // extra function
-}}
-"""
-        return filename, source
+def _expr(rng: random.Random, names: list[str], depth: int) -> str:
+    roll = rng.random()
+    if depth <= 0 or roll < 0.3:
+        return rng.choice(names) if rng.random() < 0.6 else str(rng.randint(0, 99))
+    if roll < 0.75:
+        return f"{_expr(rng, names, depth - 1)} {rng.choice(_BINARY)} {_expr(rng, names, depth - 1)}"
+    if roll < 0.85:
+        return f"{rng.choice(('-', '!', '~'))}({_expr(rng, names, depth - 1)})"
+    args = ", ".join(_expr(rng, names, depth - 1) for _ in range(rng.randint(0, 3)))
+    return f"f{rng.randint(0, 9)}({args})"
+
+
+def _block(rng: random.Random, names: list[str], depth: int, indent: str) -> list[str]:
+    lines: list[str] = []
+    for _ in range(rng.randint(2, 6)):
+        roll = rng.random()
+        if depth > 0 and roll < 0.15:
+            lines.append(f"{indent}if ({_expr(rng, names, 2)}) {{")
+            lines += _block(rng, names, depth - 1, indent + "    ")
+            lines.append(f"{indent}}}")
+        elif depth > 0 and roll < 0.25:
+            i = rng.choice(names)
+            lines.append(f"{indent}for ({i} = {_expr(rng, names, 1)}; {i} {rng.choice(('<', '<=', '!='))} "
+                         f"{_expr(rng, names, 1)}; {i}{rng.choice(('++', '--', ' += 2'))}) {{")
+            lines += _block(rng, names, depth - 1, indent + "    ")
+            lines.append(f"{indent}}}")
+        elif depth > 0 and roll < 0.32:
+            lines.append(f"{indent}while ({_expr(rng, names, 2)}) {{")
+            lines += _block(rng, names, depth - 1, indent + "    ")
+            lines.append(f"{indent}}}")
+        elif roll < 0.45:
+            name = f"v{len(names)}"
+            lines.append(f"{indent}{rng.choice(('int', 'long', 'double', 'auto'))} {name} = "
+                         f"{_expr(rng, names, 3)};")
+            names.append(name)
+        elif roll < 0.55:
+            lines.append(f"{indent}f{rng.randint(0, 9)}({_expr(rng, names, 2)});")
+        else:
+            lines.append(f"{indent}{rng.choice(names)} {rng.choice(_ASSIGN)} {_expr(rng, names, 3)};")
+    return lines
+
+
+def random_program(rng: random.Random) -> str:
+    """A program of a few random functions: independent work that shares no
+    more with other random programs than chance (and C++ syntax) gives."""
+    lines = ["#include <cstdio>", ""]
+    for fn in range(rng.randint(3, 6)):
+        params = [f"p{j}" for j in range(rng.randint(1, 3))]
+        lines.append(f"int g{fn}({', '.join('int ' + p for p in params)}) {{")
+        lines += _block(rng, list(params), 2, "    ")
+        lines.append(f"    return {_expr(rng, params, 2)};")
+        lines.append("}")
+        lines.append("")
+    return "\n".join(lines)
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Codeguard detection benchmark")
-    parser.add_argument("--n", type=int, default=500, help="Number of files")
-    parser.add_argument("--threshold", type=float, default=0.6,
-                        help="Exact Jaccard threshold")
-    parser.add_argument("--num-perm", type=int, default=128,
-                        help="MinHash permutations")
+    parser = argparse.ArgumentParser(description="Codeguard scale benchmark")
+    parser.add_argument("--n", type=int, default=500, help="Number of submissions")
+    parser.add_argument("--threshold", type=float, default=DEFAULT_THRESHOLD,
+                        help=f"similarity threshold (default {DEFAULT_THRESHOLD})")
     args = parser.parse_args()
 
     n = args.n
     threshold = args.threshold
-    num_perm = args.num_perm
-    num_planted = 20
+    num_planted = min(20, n // 2)
+    params = DetectionParams()
 
-    print(f"Generating {n} synthetic C++ files ({num_planted} planted pairs)...")
+    print(f"Generating {n} synthetic C++ submissions ({num_planted} planted pairs)...")
 
-    # 1. Generate N files with ~20 plagiarism pairs
     files: dict[str, str] = {}
     planted_pairs: set[frozenset[str]] = set()
-
-    # First: generate planted pairs (variant 0 + variant 1 of same seed)
     for i in range(num_planted):
         orig_name, orig_code = generate_cpp(seed=i, variant=0)
         clone_name, clone_code = generate_cpp(seed=i, variant=1)
         files[orig_name] = orig_code
         files[clone_name] = clone_code
         planted_pairs.add(frozenset((orig_name, clone_name)))
-
-    # Fill remaining with unique different files
-    remaining = n - len(files)
-    for i in range(remaining):
-        seed = num_planted + i
-        name, code = generate_cpp(seed=seed, variant=2)
+    for i in range(n - len(files)):
+        name, code = generate_cpp(seed=num_planted + i, variant=2)
         files[name] = code
 
-    print(f"  Total files: {len(files)}")
-    print(f"  Planted pairs: {len(planted_pairs)}")
+    t0 = time.perf_counter()
+    submissions, skipped, parsed = build_submissions(files, k=params.k, w=params.w)
+    t1 = time.perf_counter()
+    analysis = compare_submissions(
+        submissions, params=params, skipped=skipped, files_parsed=parsed,
+    )
+    t2 = time.perf_counter()
+    flagged = flag_pairs(analysis, threshold)
+    t3 = time.perf_counter()
 
-    # 2. process_batch()
-    print("\nRunning batch processing...")
-    batch = process_batch(files)
-
-    # 3. LSH pre-filter
-    print("Running LSH pre-filter...")
-    lsh = LSHIndex(threshold=threshold - 0.1, num_perm=num_perm)
-    candidates = lsh.get_all_candidates(batch.fingerprints)
-
-    # 4. Exact comparison
-    print("Running exact Jaccard comparison...")
-    suspicious = compare_candidates(candidates, batch.fingerprints,
-                                    threshold=threshold)
-
-    # 5. Count detected planted pairs
-    suspicious_pairs = {
-        frozenset((sp.file_a, sp.file_b)) for sp in suspicious
-    }
-    detected = sum(1 for pp in planted_pairs if pp in suspicious_pairs)
-
-    total_possible_pairs = n * (n - 1) // 2
-    avoided = total_possible_pairs - len(candidates)
+    found = {frozenset((f.a.name, f.b.name)) for f in flagged}
+    detected = len(planted_pairs & found)
+    false_flags = len(found - planted_pairs)
+    total_pairs = analysis.total_pairs
 
     print(f"""
-    === Codeguard detection benchmark ===
-    Files processed     : {batch.processed}
-    Files skipped       : {len(batch.skipped)}
-    Batch time          : {batch.elapsed_seconds:.3f}s
-    Avg per file        : {batch.elapsed_seconds / max(batch.processed, 1) * 1000:.1f}ms
+    === Codeguard scale benchmark ===
+    Submissions          : {len(submissions)} ({parsed} files, {len(skipped)} skipped)
+    Parse + fingerprint  : {t1 - t0:.3f}s ({(t1 - t0) / max(parsed, 1) * 1000:.2f} ms per file)
+    Filter + score       : {t2 - t1:.3f}s, every pair exactly
+    Flag + locate        : {t3 - t2:.3f}s
 
-    Candidate pairs     : {len(candidates)}   (after LSH pre-filter)
-    Suspicious pairs    : {len(suspicious)}   (after exact Jaccard >= {threshold})
-    Known planted pairs : {num_planted}
-    Detected planted    : {detected}          (planted pairs found in suspicious)
-    Recall              : {detected / max(num_planted, 1) * 100:.1f}%
-
-    O(N²) comparisons avoided: {avoided} / {total_possible_pairs}
+    Pairs of submissions : {total_pairs}
+    Sharing fingerprints : {len(analysis.scores)} (the only ones the scoring touches)
+    Common fingerprints  : {analysis.filters.common_fingerprints} dropped (in more than \
+{analysis.filters.common_limit} submissions)
+    Flagged pairs        : {len(flagged)} (similarity >= {threshold})
+    Planted pairs found  : {detected} / {num_planted}
+    Other pairs flagged  : {false_flags}
     """)
 
 

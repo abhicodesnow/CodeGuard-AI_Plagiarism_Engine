@@ -1,6 +1,6 @@
 /**
  * multipartUpload middleware: hands the operation to the next handler and
- * removes stored ZIPs that the mutation did not claim.
+ * removes stored ZIPs (and starter code) that the mutation did not claim.
  */
 import http from 'node:http';
 import type { AddressInfo } from 'node:net';
@@ -12,6 +12,7 @@ import { UploadError, type PendingUpload, type ReceivedUpload } from '../src/sto
 
 const OPERATIONS = JSON.stringify({ query: '{ __typename }' });
 const STORED = { jobId: 'job-1', objectKey: 'submissions/job-1.zip', sizeBytes: 10 };
+const BASE = { objectKey: 'submissions/job-1-base.cpp', sizeBytes: 4 };
 
 const servers: http.Server[] = [];
 afterEach(async () => {
@@ -46,7 +47,7 @@ const post = (url: string) => fetch(url, { method: 'POST', body: new FormData() 
 const settle = () => new Promise((r) => setTimeout(r, 20));
 
 test('passes the operation on as a JSON body and keeps a claimed upload', async () => {
-  const h = await app(async () => ({ operations: OPERATIONS, upload: STORED }), true);
+  const h = await app(async () => ({ operations: OPERATIONS, upload: STORED, baseCode: null }), true);
   const res = await post(h.url);
 
   expect(await res.json()).toEqual({ ok: true });
@@ -56,14 +57,14 @@ test('passes the operation on as a JSON body and keeps a claimed upload', async 
 });
 
 test('removes an upload nobody claimed once the response is sent', async () => {
-  const h = await app(async () => ({ operations: OPERATIONS, upload: STORED }), false);
+  const h = await app(async () => ({ operations: OPERATIONS, upload: STORED, baseCode: null }), false);
   await (await post(h.url)).json();
   await settle();
   expect(h.removed).toEqual(['submissions/job-1.zip']);
 });
 
 test('rejects a form without operations and removes its upload', async () => {
-  const h = await app(async () => ({ operations: null, upload: STORED }), true);
+  const h = await app(async () => ({ operations: null, upload: STORED, baseCode: null }), true);
   const res = await post(h.url);
 
   expect(res.status).toBe(400);
@@ -90,4 +91,44 @@ test('leaves JSON requests to the next handler', async () => {
   });
   expect(await res.json()).toEqual({ ok: true });
   expect(h.seen()).toEqual(JSON.parse(OPERATIONS));
+});
+
+test('hands the starter code to the mutation with the upload', async () => {
+  let seen: PendingUpload | undefined;
+  const a = express();
+  a.post('/graphql', multipartUpload({
+    receive: async (req) => { req.resume(); return { operations: OPERATIONS, upload: STORED, baseCode: BASE }; },
+    remove: async () => {},
+    newJobId: () => 'job-1',
+  }), (req, res) => {
+    seen = (req as any).__codeguardUpload;
+    res.json({ ok: true });
+  });
+  const server = http.createServer(a);
+  servers.push(server);
+  await new Promise<void>((r) => server.listen(0, '127.0.0.1', r));
+  const { port } = server.address() as AddressInfo;
+  await (await post(`http://127.0.0.1:${port}/graphql`)).json();
+  expect(seen).toEqual({ ...STORED, baseCode: BASE, claimed: false });
+});
+
+test('removes unclaimed starter code with the ZIP', async () => {
+  const h = await app(async () => ({ operations: OPERATIONS, upload: STORED, baseCode: BASE }), false);
+  await (await post(h.url)).json();
+  await settle();
+  expect(h.removed.sort()).toEqual(['submissions/job-1-base.cpp', 'submissions/job-1.zip']);
+});
+
+test('keeps claimed starter code', async () => {
+  const h = await app(async () => ({ operations: OPERATIONS, upload: STORED, baseCode: BASE }), true);
+  await (await post(h.url)).json();
+  await settle();
+  expect(h.removed).toEqual([]);
+});
+
+test('removes starter code sent without a ZIP', async () => {
+  const h = await app(async () => ({ operations: OPERATIONS, upload: null, baseCode: BASE }), true);
+  await (await post(h.url)).json();
+  await settle();
+  expect(h.removed).toEqual(['submissions/job-1-base.cpp']);
 });

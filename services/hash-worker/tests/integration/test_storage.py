@@ -41,13 +41,13 @@ class TestRedisStateRoundTrip:
         job_id = "test-roundtrip-001"
 
         try:
-            manager.update_status(job_id, JobStatus.COMPARING, progress=75, message="Running Jaccard")
+            manager.update_status(job_id, JobStatus.COMPARING, progress=75, message="Comparing submissions")
             result = manager.get_status(job_id)
 
             assert result is not None
             assert result["status"] == "COMPARING"
             assert result["progress"] == "75"
-            assert result["message"] == "Running Jaccard"
+            assert result["message"] == "Comparing submissions"
             assert "updated_at" in result
 
             # TTL should be set

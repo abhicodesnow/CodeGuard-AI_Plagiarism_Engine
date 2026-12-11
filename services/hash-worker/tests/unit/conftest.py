@@ -1,12 +1,28 @@
-"""Mocks of the hash-worker's three dependencies (Kafka, Redis, MinIO) for unit tests."""
+"""Mocks of the hash-worker's three dependencies (Kafka, Redis, MinIO) for unit tests.
+
+The mock MinIO holds ``test.zip``: the class in ``cpp_samples.CLASS`` (alice,
+bob and carol; bob copied alice). A test can put other objects in
+``mock_minio_client.objects``: a ``{path: source}`` dict is a ZIP, a string is
+a single uploaded source file.
+"""
 
 from __future__ import annotations
 
+from collections.abc import Iterator, Mapping
 from unittest.mock import MagicMock
 
 import pytest
 
+from cpp_samples import CLASS
 from minio_client import ZipEntry
+
+
+def zip_entries(files: Mapping[str, str]) -> list[ZipEntry]:
+    """What MinIOClient.stream_cpp_files yields for a ZIP holding *files*."""
+    return [
+        ZipEntry(filename=path, source_code=source, size_bytes=len(source.encode("utf-8")))
+        for path, source in files.items()
+    ]
 
 
 @pytest.fixture
@@ -35,21 +51,28 @@ def mock_state_manager() -> MagicMock:
 
 @pytest.fixture
 def mock_minio_client() -> MagicMock:
-    """Mock MinIOClient returning 2 C++ files from stream_cpp_files."""
+    """Mock MinIOClient serving the objects in ``client.objects`` by key."""
     client = MagicMock()
-    client.stream_cpp_files = MagicMock(return_value=iter([
-        ZipEntry(
-            filename="sol_a.cpp",
-            source_code="int main(){ int x=0; for(int i=0;i<10;i++){x+=i;} return x; }",
-            size_bytes=62,
-        ),
-        ZipEntry(
-            filename="sol_b.cpp",
-            source_code="int main(){ int y=0; for(int j=0;j<10;j++){y+=j;} return y; }",
-            size_bytes=62,
-        ),
-    ]))
+    client.objects = {"test.zip": dict(CLASS)}
+
+    def stream_cpp_files(bucket: str, object_key: str, **_kwargs: object) -> Iterator[ZipEntry]:
+        files = client.objects[object_key]
+        assert isinstance(files, dict), f"{object_key} is not a ZIP"
+        return iter(zip_entries(files))
+
+    def read_source(bucket: str, object_key: str, max_file_bytes: int = 500_000) -> ZipEntry:
+        source = client.objects[object_key]
+        assert isinstance(source, str), f"{object_key} is a ZIP"
+        return ZipEntry(
+            filename=object_key.rsplit("/", 1)[-1],
+            source_code=source,
+            size_bytes=len(source.encode("utf-8")),
+        )
+
+    client.stream_cpp_files = MagicMock(side_effect=stream_cpp_files)
+    client.read_source = MagicMock(side_effect=read_source)
     client.put_json = MagicMock()
+    client.put_text = MagicMock()
     client.health_check = MagicMock(return_value=True)
     return client
 

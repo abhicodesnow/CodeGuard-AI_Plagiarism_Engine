@@ -216,7 +216,7 @@ def build_synthetic_report(
     Args:
         pair_payload:          SuspiciousPairEvent dict for this pair.
         representative_report: The stored report dict of the representative pair.
-        group_size:            Number of files in the group (connected component).
+        group_size:            Number of submissions in the group (connected component).
 
     Returns:
         A dict in the same report schema the ai-worker stores for analysed pairs
@@ -226,7 +226,7 @@ def build_synthetic_report(
     rep_score = float(representative_report.get("similarityScore", 0.0))
     rep_summary = str(representative_report.get("evidence_summary", "")).strip()
     summary = (
-        f"This pair is part of a group of {group_size} mutually similar files. "
+        f"This pair is part of a group of {group_size} mutually similar submissions. "
         f"Only the most similar pair in the group "
         f"({representative_report.get('fileAName')} \u2194 "
         f"{representative_report.get('fileBName')}, {rep_score:.0%} similar) was sent "
@@ -236,7 +236,7 @@ def build_synthetic_report(
         summary += f" Representative analysis: {rep_summary}"
 
     return {
-        "schemaVersion":          1,
+        "schemaVersion":          2,
         "pairId":                 pair_payload["pairId"],
         "jobId":                  pair_payload.get("jobId"),
         "fileAName":              pair_payload.get("fileAName"),

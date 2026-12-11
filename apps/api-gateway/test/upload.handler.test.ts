@@ -1,5 +1,5 @@
 /**
- * receiveUpload: multipart request → ZIP in object storage.
+ * receiveUpload: multipart request → ZIP (and starter code) in object storage.
  *
  * Requests go through a real HTTP server; storage is an in-memory fake that
  * reads the stream it is given, like MinIO's putObject does.
@@ -12,6 +12,7 @@ import type { Readable } from 'node:stream';
 import { afterEach, describe, expect, test } from 'vitest';
 
 import {
+  baseCodeKey,
   receiveUpload,
   UploadError,
   type ReceivedUpload,
@@ -133,6 +134,7 @@ describe('receiveUpload', () => {
     expect(await res.json()).toEqual({
       operations: OPERATIONS,
       upload: { jobId: 'job-1', objectKey: KEY, sizeBytes: ZIP.length },
+      baseCode: null,
     });
     expect(h.store.objects.get(KEY)?.equals(ZIP)).toBe(true);
   });
@@ -151,7 +153,7 @@ describe('receiveUpload', () => {
   test('a form without a file stores nothing', async () => {
     const h = await harness();
     await fetch(h.url, { method: 'POST', body: form([['operations', OPERATIONS]]) });
-    expect(await h.outcome()).toEqual({ operations: OPERATIONS, upload: null });
+    expect(await h.outcome()).toEqual({ operations: OPERATIONS, upload: null, baseCode: null });
     expect(h.store.puts).toBe(0);
   });
 
@@ -246,6 +248,122 @@ describe('receiveUpload', () => {
     expect(res.status).toBe(400);
     expect(((await res.json()) as { code: string }).code).toBe('PARSE_ERROR');
   });
+});
+
+const STARTER = Buffer.from('#include <cstdio>\nint read_table(FILE* in);\n');
+const sourceBlob = (bytes: Buffer = STARTER) => new Blob([bytes], { type: 'text/x-c++src' });
+
+describe('receiveUpload with starter code ("baseCode")', () => {
+  test('a starter code ZIP is stored next to the upload', async () => {
+    const h = await harness();
+    await fetch(h.url, {
+      method: 'POST',
+      body: form([
+        ['operations', OPERATIONS],
+        ['file', zipBlob(), 'class.zip'],
+        ['baseCode', zipBlob(), 'starter.zip'],
+      ]),
+    });
+
+    expect(await h.outcome()).toEqual({
+      operations: OPERATIONS,
+      upload: { jobId: 'job-1', objectKey: KEY, sizeBytes: ZIP.length },
+      baseCode: { objectKey: 'submissions/job-1-base.zip', sizeBytes: ZIP.length },
+    });
+    expect(h.store.objects.get('submissions/job-1-base.zip')?.equals(ZIP)).toBe(true);
+  });
+
+  test('one source file can be the starter code, before or after the ZIP', async () => {
+    const h = await harness();
+    await fetch(h.url, {
+      method: 'POST',
+      body: form([
+        ['operations', OPERATIONS],
+        ['baseCode', sourceBlob(), 'Table.CPP'],
+        ['file', zipBlob(), 'class.zip'],
+      ]),
+    });
+
+    const { upload, baseCode } = await h.outcome();
+    expect(upload?.objectKey).toBe(KEY);
+    expect(baseCode).toEqual({ objectKey: 'submissions/job-1-base.cpp', sizeBytes: STARTER.length });
+    expect(h.store.objects.get('submissions/job-1-base.cpp')?.equals(STARTER)).toBe(true);
+  });
+
+  test('starter code that is not a ZIP or a C/C++ file is rejected, and nothing is kept', async () => {
+    const h = await harness();
+    const res = await fetch(h.url, {
+      method: 'POST',
+      body: form([
+        ['operations', OPERATIONS],
+        ['file', zipBlob(), 'class.zip'],
+        ['baseCode', sourceBlob(Buffer.from('notes')), 'starter.txt'],
+      ]),
+    });
+
+    expect(res.status).toBe(415);
+    expect(((await res.json()) as { message: string }).message).toMatch(
+      /starter code must be a ZIP or one C\/C\+\+ source file/,
+    );
+    expect(h.store.objects.size).toBe(0);
+  });
+
+  test('a starter code ".zip" that is not a ZIP is rejected', async () => {
+    const h = await harness();
+    const res = await fetch(h.url, {
+      method: 'POST',
+      body: form([
+        ['operations', OPERATIONS],
+        ['file', zipBlob(), 'class.zip'],
+        ['baseCode', sourceBlob(), 'starter.zip'],
+      ]),
+    });
+
+    expect(res.status).toBe(415);
+    expect(((await res.json()) as { message: string }).message).toBe(
+      'The starter code ZIP is not a ZIP archive',
+    );
+    expect(h.store.objects.size).toBe(0);
+  });
+
+  test('an empty starter code file is rejected', async () => {
+    const h = await harness();
+    const res = await fetch(h.url, {
+      method: 'POST',
+      body: form([
+        ['operations', OPERATIONS],
+        ['file', zipBlob(), 'class.zip'],
+        ['baseCode', sourceBlob(Buffer.alloc(0)), 'starter.cpp'],
+      ]),
+    });
+
+    expect(res.status).toBe(415);
+    expect(h.store.objects.size).toBe(0);
+  });
+
+  test('a second file of the same field is ignored', async () => {
+    const h = await harness();
+    await fetch(h.url, {
+      method: 'POST',
+      body: form([
+        ['operations', OPERATIONS],
+        ['file', zipBlob(), 'class.zip'],
+        ['file', zipBlob(Buffer.from('PK\x03\x04 second')), 'other.zip'],
+      ]),
+    });
+    const { upload } = await h.outcome();
+    expect(upload?.sizeBytes).toBe(ZIP.length);
+    expect(h.store.puts).toBe(1);
+  });
+});
+
+test('baseCodeKey keeps the extension the hash worker reads the starter code by', () => {
+  expect(baseCodeKey('j', 'starter.zip')).toBe('submissions/j-base.zip');
+  expect(baseCodeKey('j', 'lab/Table.HPP')).toBe('submissions/j-base.hpp');
+  expect(baseCodeKey('j', 'main.c')).toBe('submissions/j-base.c');
+  expect(baseCodeKey('j', 'starter.tar.gz')).toBeNull();
+  expect(baseCodeKey('j', 'Makefile')).toBeNull();
+  expect(baseCodeKey('j', undefined)).toBeNull();
 });
 
 test('the MinIO client uploads streams in fixed, small parts', () => {

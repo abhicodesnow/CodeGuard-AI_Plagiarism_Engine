@@ -235,5 +235,5 @@ class TestBuildSyntheticReport:
     def test_synthetic_report_has_schema_version_and_timestamp(self):
         pair   = make_pair("p1", "a.cpp", "b.cpp", 0.7)
         report = build_synthetic_report(pair, self.REP_REPORT, group_size=3)
-        assert report["schemaVersion"] == 1
+        assert report["schemaVersion"] == 2
         assert "T" in report["generatedAt"]   # ISO 8601 timestamp

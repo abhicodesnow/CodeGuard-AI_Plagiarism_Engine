@@ -126,6 +126,62 @@ async def test_group_members_inherit_the_representative_verdict():
     assert len(sink.fetches) == len(set(sink.fetches)) == 3
 
 
+MATCHES = [{"startA": 2, "endA": 3, "startB": 2, "endB": 3}]
+
+
+def matched_pair(file_a, file_b, score):
+    return dataclasses.asdict(SuspiciousPairEvent.create(
+        JOB, file_a, file_b, score, 40, 42,
+        containment=0.8, shared=33, files_a=["main.cpp"], files_b=["main.cpp", "util.h"],
+        lines_a=5, lines_b=5, matched_lines_a=2, matched_lines_b=2, matches=MATCHES,
+    ))
+
+
+@pytest.mark.asyncio
+async def test_reports_carry_the_hash_workers_matches():
+    ab = matched_pair("alice.cpp", "bob.cpp", 0.95)
+    ac = matched_pair("alice.cpp", "carol.cpp", 0.80)
+    sink, analyst = FakeSink(), make_analyst()
+    analyst.analyse = AsyncMock(return_value=llm_report(ab["pairId"]))
+
+    await handle_pair_batch([ab, ac], analyst=analyst, sink=sink, config=CONFIG)
+
+    assert analyst.analyse.call_args[0][0].containment == 0.8
+    for pair_id in (ab["pairId"], ac["pairId"]):          # analysed and inherited alike
+        report = sink.reports[pair_id]
+        assert report["schemaVersion"] == 2
+        assert report["matches"] == MATCHES
+        assert report["containmentScore"] == 0.8
+        assert report["sharedFingerprints"] == 33
+        assert report["filesB"] == ["main.cpp", "util.h"]
+        assert (report["matchedLinesA"], report["linesA"]) == (2, 5)
+
+
+@pytest.mark.asyncio
+async def test_the_llm_sees_the_matching_passages_of_a_long_submission():
+    long_a = "\n".join(f"int filler_a{i} = {i};" for i in range(400)) + "\n"
+    long_b = "\n".join(f"int filler_b{i} = {i};" for i in range(400)) + "\n"
+    event = dataclasses.asdict(SuspiciousPairEvent.create(
+        JOB, "alice", "bob", 0.6,
+        matches=[{"startA": 300, "endA": 305, "startB": 10, "endB": 15}],
+    ))
+    sink = FakeSink({f"extracted/{JOB}/alice": long_a, f"extracted/{JOB}/bob": long_b})
+    analyst = make_analyst()
+    analyst.analyse = AsyncMock(return_value=llm_report(event["pairId"]))
+
+    await handle_pair_batch(
+        [event], analyst=analyst, sink=sink,
+        config=AIWorkerConfig(max_source_chars=1000, report_source_chars=20_000),
+    )
+
+    pair_input: PairInput = analyst.analyse.call_args[0][0]
+    assert "filler_a299 = 299" in pair_input.source_a          # line 300
+    assert "filler_a0 =" not in pair_input.source_a
+    assert "not shown" in pair_input.source_a
+    assert "filler_b9 = 9" in pair_input.source_b               # line 10
+    assert sink.reports[event["pairId"]]["file_a_diff"] == long_a   # the report keeps it all
+
+
 @pytest.mark.asyncio
 async def test_missing_source_gives_fallback_without_llm_call():
     p = pair("alice.cpp", "bob.cpp", 0.95)

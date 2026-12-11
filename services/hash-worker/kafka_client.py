@@ -1,7 +1,7 @@
 """Kafka consumer/producer infrastructure for the Codeguard hash-worker.
 
 Infrastructure-only module — never imports from algorithm files (pipeline,
-ast_engine, winnowing, comparator, lsh_index).  Provides a robust consumer
+ast_engine, winnowing, submissions, comparator).  Provides a robust consumer
 base that the handler plugs into.
 
 Consumer group: ``hash-workers`` (Dev A's API gateway expects this exact name).

@@ -8,9 +8,10 @@ job into a batch and calls :func:`handle_pair_batch` with them. For each job:
    marked done again, never re-analysed.
 2. Group pairs into similarity groups ("cheating rings") with the deduplicator.
    Only the most similar pair of each group goes to the LLM.
-3. For each group: fetch both sources from MinIO, analyse the representative
-   pair, store its report, then store an inherited report for every other pair
-   of the group (no extra LLM call).
+3. For each group: fetch both submissions' documents from MinIO, analyse the
+   representative pair (a long document is cut down to the passages the
+   hash-worker matched), store its report, then store an inherited report for
+   every other pair of the group (no extra LLM call).
 4. Flag pairs a person should check (review.py): very similar pairs the AI
    did not call plagiarism, and files that look like they address the AI.
 5. Mark the group's pairs done. Once every pair of the job has a report, the
@@ -56,14 +57,17 @@ from schemas import SuspiciousPairEvent  # noqa: E402
 
 logger = logging.getLogger("codeguard.ai-handler")
 
+# Schema 2: pairs of submissions, with the hash-worker's matching passages.
+REPORT_SCHEMA_VERSION = 2
+
 
 @dataclass
 class AIWorkerConfig:
-    # Characters of each file sent to the LLM (keeps prompts within budget).
+    # Characters of each submission sent to the LLM (keeps prompts within budget).
     max_source_chars: int = 4000
-    # Characters of each file stored in the report for the side-by-side view.
-    report_source_chars: int = 20_000
-    # Bucket holding extracted/{jobId}/{file} sources (uploaded by the hash-worker).
+    # Characters of each submission stored in the report for the side-by-side view.
+    report_source_chars: int = 100_000
+    # Bucket holding extracted/{jobId}/{submission} documents (uploaded by the hash-worker).
     reports_bucket: str = "codeguard-reports"
     # A pair at least this similar that the AI does not call plagiarism is
     # flagged for human review (review.py).
@@ -93,6 +97,80 @@ def truncate_source(source: str, max_chars: int) -> str:
     return cut + "\n... [truncated]"
 
 
+def excerpt_source(
+    source: str,
+    ranges: list[tuple[int, int]],
+    max_chars: int,
+    *,
+    context: int = 2,
+) -> str:
+    """What the LLM sees of a submission: at most about *max_chars* characters.
+
+    The whole source when it fits. Otherwise the matching passages (*ranges*:
+    1-based, inclusive line ranges) with *context* lines around each, longest
+    first while they fit, shown in file order with every stretch left out
+    marked by a comment. Without ranges, the start of the source.
+    """
+    if len(source) <= max_chars or not ranges:
+        return truncate_source(source, max_chars)
+
+    lines = source.split("\n")
+    n = len(lines)
+    spans = sorted(
+        (max(1, a - context), min(n, b + context)) for a, b in ranges if 1 <= a <= n and a <= b
+    )
+    merged: list[tuple[int, int]] = []
+    for a, b in spans:
+        if merged and a <= merged[-1][1] + 1:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], b))
+        else:
+            merged.append((a, b))
+
+    def size(a: int, b: int) -> int:
+        return sum(len(lines[i]) + 1 for i in range(a - 1, b)) + 48   # + an omission marker
+
+    chosen: list[tuple[int, int]] = []
+    used = 0
+    for a, b in sorted(merged, key=lambda r: r[1] - r[0], reverse=True):
+        if used + size(a, b) <= max_chars:
+            chosen.append((a, b))
+            used += size(a, b)
+        elif not chosen:                    # the longest passage alone is too long: its start
+            end = a
+            while end < b and size(a, end + 1) <= max_chars:
+                end += 1
+            chosen.append((a, end))
+            used += size(a, end)
+    if not chosen:
+        return truncate_source(source, max_chars)
+
+    out: list[str] = []
+    shown_to = 0
+    for a, b in sorted(chosen):
+        if a > shown_to + 1:
+            out.append(f"// ... lines {shown_to + 1}-{a - 1} not shown ...")
+        out.extend(lines[a - 1:b])
+        shown_to = b
+    if shown_to < n:
+        out.append(f"// ... lines {shown_to + 1}-{n} not shown ...")
+    return "\n".join(out)
+
+
+def pair_details(event: SuspiciousPairEvent) -> dict[str, Any]:
+    """The hash-worker's findings for a pair, as the report document stores them."""
+    return {
+        "containmentScore":   event.containmentScore,
+        "sharedFingerprints": event.sharedFingerprints,
+        "filesA":             list(event.filesA),
+        "filesB":             list(event.filesB),
+        "linesA":             event.linesA,
+        "linesB":             event.linesB,
+        "matchedLinesA":      event.matchedLinesA,
+        "matchedLinesB":      event.matchedLinesB,
+        "matches":            [dict(m) for m in event.matches],
+    }
+
+
 def build_report_document(
     event: SuspiciousPairEvent,
     report: ForensicReport,
@@ -108,12 +186,13 @@ def build_report_document(
     Matches ForensicReport in shared/types/index.ts (read by the web app).
     """
     return {
-        "schemaVersion":          1,
+        "schemaVersion":          REPORT_SCHEMA_VERSION,
         "pairId":                 event.pairId,
         "jobId":                  event.jobId,
         "fileAName":              event.fileAName,
         "fileBName":              event.fileBName,
         "similarityScore":        event.similarityScore,
+        **pair_details(event),
         "verdict":                report.verdict,
         "confidence":             report.confidence,
         "obfuscation_techniques": list(report.obfuscation_techniques),
@@ -206,7 +285,7 @@ async def handle_pair_batch(
         logger.error("Malformed pair event | job=%s | pair=%s | %s", job_id, pair_id, error)
         fallback = analyst.fallback_report(pair_id, f"the pair event was malformed ({error})")
         doc = {
-            "schemaVersion": 1, "pairId": pair_id, "jobId": job_id,
+            "schemaVersion": REPORT_SCHEMA_VERSION, "pairId": pair_id, "jobId": job_id,
             **dataclasses.asdict(fallback),
             "isRepresentative": True, "representativePairId": pair_id, "groupSize": 2,
             "generatedAt": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
@@ -289,9 +368,16 @@ async def _process_job(
                 pair_id=rep_id,
                 file_a=rep.fileAName,
                 file_b=rep.fileBName,
-                source_a=truncate_source(source_a or "", config.max_source_chars),
-                source_b=truncate_source(source_b or "", config.max_source_chars),
+                source_a=excerpt_source(
+                    source_a or "", [(m["startA"], m["endA"]) for m in rep.matches],
+                    config.max_source_chars,
+                ),
+                source_b=excerpt_source(
+                    source_b or "", [(m["startB"], m["endB"]) for m in rep.matches],
+                    config.max_source_chars,
+                ),
                 similarity=rep.similarityScore,
+                containment=rep.containmentScore,
             ))
 
         rep_doc = build_report_document(
@@ -308,6 +394,7 @@ async def _process_job(
                 continue
             member = by_id[pair_id]
             doc = build_synthetic_report(dataclasses.asdict(member), rep_doc, len(group_files))
+            doc.update(pair_details(member))
             src_a, src_b = await asyncio.gather(
                 get_source(member.fileAObjectKey), get_source(member.fileBObjectKey),
             )
