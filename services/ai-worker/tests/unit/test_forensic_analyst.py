@@ -17,7 +17,7 @@ from openai.types.chat import ChatCompletion, ChatCompletionMessage
 from openai.types.chat.chat_completion import Choice
 
 from rate_limiter import TokenBucket, TokenBucketConfig
-from forensic_analyst import ForensicAnalyst, PairInput, safe_file_name
+from forensic_analyst import RATE_LIMIT_BUDGET_S, VERDICTS, ForensicAnalyst, PairInput, safe_file_name
 from handler import truncate_source
 
 # --- TokenBucket Tests ---
@@ -139,9 +139,40 @@ async def test_forensic_analyst_fallback_on_rate_limit(analyst, base_pair):
     
     with patch("asyncio.sleep", new_callable=AsyncMock) as mock_sleep:
         report = await analyst.analyse(base_pair)
-    
+
+    # Gives up once the rate-limit budget is spent, then uses its attempts
+    slept = sum(c.args[0] for c in mock_sleep.call_args_list)
     assert report.is_fallback is True
-    assert mock_sleep.call_count == 2
+    assert RATE_LIMIT_BUDGET_S - 5 <= slept <= RATE_LIMIT_BUDGET_S + 20
+
+
+@pytest.mark.asyncio
+async def test_rate_limit_waits_as_long_as_the_server_asks(analyst, base_pair, caplog):
+    response = httpx.Response(429, headers={"retry-after": "7.5"}, request=httpx.Request("POST", "http://test"))
+    create = analyst.openai_client.chat.completions.create
+    create.side_effect = openai.RateLimitError("tokens per minute exceeded", response=response, body=None)
+
+    with patch("asyncio.sleep", new_callable=AsyncMock) as mock_sleep:
+        report = await analyst.analyse(base_pair)
+
+    waits = [c.args[0] for c in mock_sleep.call_args_list]
+    assert all(7.5 <= w <= 8.5 for w in waits)              # Retry-After plus jitter, not 2**attempt
+    assert report.is_fallback is True
+    assert "tokens per minute exceeded" in caplog.text      # the giving-up warning says why
+
+@pytest.mark.asyncio
+async def test_rate_limits_slow_the_pair_down_instead_of_failing_it(analyst, base_pair):
+    response = httpx.Response(429, headers={"retry-after": "15"}, request=httpx.Request("POST", "http://test"))
+    limited = openai.RateLimitError("tokens per minute exceeded", response=response, body=None)
+    create = analyst.openai_client.chat.completions.create
+    create.side_effect = [limited] * 5 + [get_mock_openai_response(VALID_JSON)]   # max_retries is 2
+
+    with patch("asyncio.sleep", new_callable=AsyncMock):
+        report = await analyst.analyse(base_pair)
+
+    assert report.is_fallback is False
+    assert create.call_count == 6
+
 
 @pytest.mark.asyncio
 async def test_forensic_analyst_fallback_on_unreachable(analyst, base_pair):
@@ -302,13 +333,17 @@ def test_file_names_are_one_bounded_line(analyst):
 
 
 @pytest.mark.asyncio
-async def test_asks_for_a_json_object(analyst, base_pair):
+async def test_asks_for_the_strict_report_schema(analyst, base_pair):
     create = analyst.openai_client.chat.completions.create
     create.return_value = get_mock_openai_response(VALID_JSON)
 
     await analyst.analyse(base_pair)
 
-    assert create.call_args.kwargs["response_format"] == {"type": "json_object"}
+    fmt = create.call_args.kwargs["response_format"]
+    assert fmt["type"] == "json_schema" and fmt["json_schema"]["strict"] is True
+    schema = fmt["json_schema"]["schema"]
+    assert set(schema["required"]) == set(schema["properties"])   # strict mode needs every field required
+    assert schema["properties"]["verdict"]["enum"] == list(VERDICTS)
 
 
 def _bad_request(message):
@@ -317,22 +352,46 @@ def _bad_request(message):
 
 
 @pytest.mark.asyncio
-async def test_json_mode_is_dropped_when_the_api_rejects_it(analyst, base_pair):
+async def test_response_format_steps_down_when_the_api_rejects_it(analyst, base_pair):
     create = analyst.openai_client.chat.completions.create
     create.side_effect = [
+        _bad_request("Invalid parameter: 'response_format' of type 'json_schema' is not supported"),
         _bad_request("Invalid parameter: 'response_format' of type 'json_object' is not supported"),
         get_mock_openai_response(VALID_JSON),
         get_mock_openai_response(VALID_JSON),
     ]
 
     report = await analyst.analyse(base_pair)
-    assert report.is_fallback is False                      # retried at once, without it
-    assert "response_format" not in create.call_args.kwargs
-    assert analyst.json_mode is False
+    assert report.is_fallback is False                      # schema, then json_object, then neither
+    types = [c.kwargs.get("response_format", {}).get("type") for c in create.call_args_list]
+    assert types == ["json_schema", "json_object", None]
+    assert analyst.format_level == 2
 
     await analyst.analyse(base_pair)                        # remembered for later calls
-    assert create.call_count == 3
+    assert create.call_count == 4
     assert "response_format" not in create.call_args.kwargs
+
+
+@pytest.mark.asyncio
+async def test_concurrent_rejections_step_down_only_once(analyst, base_pair):
+    rejected = _bad_request("'response_format' of type 'json_schema' is not supported")
+    calls = []
+
+    async def create(**kwargs):
+        calls.append(kwargs.get("response_format", {}).get("type"))
+        if kwargs.get("response_format", {}).get("type") == "json_schema":
+            await asyncio.sleep(0)                          # let both calls send the schema first
+            raise rejected
+        return get_mock_openai_response(VALID_JSON)
+
+    analyst.openai_client.chat.completions.create.side_effect = create
+    analyst.semaphore = asyncio.Semaphore(2)
+
+    reports = await asyncio.gather(analyst.analyse(base_pair), analyst.analyse(base_pair))
+
+    assert all(not r.is_fallback for r in reports)
+    assert analyst.format_level == 1                        # json_object kept, not skipped
+    assert calls.count("json_object") == 2
 
 
 @pytest.mark.asyncio
@@ -358,5 +417,5 @@ async def test_other_bad_requests_still_fall_back(analyst, base_pair, caplog):
 
     assert report.is_fallback is True
     assert "API error 400" in report.evidence_summary
-    assert analyst.json_mode is True
+    assert analyst.format_level == 0                    # an unrelated 400 keeps the schema
     assert "context too long" in caplog.text            # the failure is logged, not silent

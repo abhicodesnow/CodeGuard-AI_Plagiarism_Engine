@@ -63,6 +63,28 @@ USER_PROMPT = (
     "}}"
 )
 
+# Strict structured output: the provider constrains decoding to this schema,
+# so the reply is always valid JSON with these fields (no "0. nine" glitches).
+REPORT_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "verdict": {"type": "string", "enum": list(VERDICTS)},
+        "confidence": {"type": "number"},
+        "obfuscation_techniques": {"type": "array", "items": {"type": "string"}},
+        "evidence_summary": {"type": "string"},
+    },
+    "required": ["verdict", "confidence", "obfuscation_techniques", "evidence_summary"],
+    "additionalProperties": False,
+}
+
+# Best first; a provider that rejects one is asked with the next from then on.
+RESPONSE_FORMATS = (
+    {"type": "json_schema",
+     "json_schema": {"name": "forensic_report", "strict": True, "schema": REPORT_SCHEMA}},
+    {"type": "json_object"},
+    None,                                   # plain text: the prompt still asks for JSON
+)
+
 _MAX_NAME_CHARS = 120
 
 
@@ -75,18 +97,33 @@ def safe_file_name(name: str) -> str:
     return cleaned
 
 
-def _rejects_json_mode(exc: openai.APIStatusError) -> bool:
+def _rejects_response_format(exc: openai.APIStatusError) -> bool:
     """True if the API refused the request because of response_format."""
-    if exc.status_code not in (400, 422):
+    if exc.status_code not in (400, 422) or _json_generation_failed(exc):
         return False
     text = f"{exc} {getattr(exc, 'body', '')}".lower()
-    return "response_format" in text or "json_object" in text
+    return any(k in text for k in ("response_format", "json_object", "json_schema"))
 
 
 def _json_generation_failed(exc: openai.APIStatusError) -> bool:
     """True if the model's JSON came out invalid (Groq: json_validate_failed): worth another try."""
     text = f"{exc} {getattr(exc, 'body', '')}".lower()
     return exc.status_code == 400 and ("json_validate_failed" in text or "failed to generate json" in text)
+
+_MAX_RETRY_AFTER_S = 60.0
+# Waiting out rate limits (e.g. a free tier's tokens per minute) doesn't use up
+# attempts: a busy job slows down instead of filling with INCONCLUSIVE reports.
+RATE_LIMIT_BUDGET_S = 300.0
+
+
+def _backoff(attempt: int, exc: Exception | None = None) -> float:
+    """Seconds to wait before the next try: the server's Retry-After when it sent one."""
+    response = getattr(exc, "response", None)
+    try:
+        after = float(response.headers.get("retry-after"))  # type: ignore[union-attr]
+        return min(_MAX_RETRY_AFTER_S, max(0.0, after)) + random.uniform(0, 1)
+    except (AttributeError, TypeError, ValueError):
+        return (2 ** attempt) + random.uniform(0, 1)
 
 @dataclass
 class PairInput:
@@ -134,9 +171,8 @@ class ForensicAnalyst:
         self.max_tokens = max_tokens
         self.max_source_chars = max_source_chars
         self.max_retries = max_retries
-        # Ask for JSON output (response_format=json_object) until the API says
-        # it does not support it; then ask without it.
-        self.json_mode = True
+        # Index into RESPONSE_FORMATS: strict schema until the API refuses it
+        self.format_level = 0
 
     async def analyse(self, pair: PairInput) -> ForensicReport:
         """
@@ -154,9 +190,13 @@ class ForensicAnalyst:
             messages = self._build_prompt(pair)
 
             attempt = 0
+            last_error: Exception | None = None
+            rate_limited_s = 0.0
             while attempt < self.max_retries:
                 attempt += 1
-                extra = {"response_format": {"type": "json_object"}} if self.json_mode else {}
+                level = self.format_level
+                fmt = RESPONSE_FORMATS[level]
+                extra = {"response_format": fmt} if fmt else {}
                 try:
                     response = await self.openai_client.chat.completions.create(
                         model=self.model,
@@ -169,20 +209,26 @@ class ForensicAnalyst:
                     content = response.choices[0].message.content or ""
                     return self._parse_response(content, pair.pair_id)
 
-                except openai.RateLimitError:
-                    wait = (2 ** attempt) + random.uniform(0, 1)
+                except openai.RateLimitError as e:
+                    last_error = e
+                    wait = _backoff(attempt, e)
+                    if rate_limited_s + wait <= RATE_LIMIT_BUDGET_S:
+                        rate_limited_s += wait
+                        attempt -= 1          # the provider said "later", not "no"
                     await asyncio.sleep(wait)
                 except openai.APIStatusError as e:
-                    if self.json_mode and _rejects_json_mode(e):
+                    if fmt and _rejects_response_format(e):
+                        # max(): concurrent calls rejected at the same level step down once
+                        self.format_level = max(self.format_level, level + 1)
                         logger.warning(
-                            "The LLM API does not accept response_format=json_object (%s); "
-                            "asking without it from now on", e.status_code,
+                            "The LLM API does not accept response_format=%s (%s); "
+                            "asking with %s from now on", fmt["type"], e.status_code,
+                            (RESPONSE_FORMATS[self.format_level] or {"type": "none"})["type"],
                         )
-                        self.json_mode = False
                         attempt -= 1          # not the model's fault: retry at once
                     elif e.status_code >= 500 or _json_generation_failed(e):
-                        wait = (2 ** attempt) + random.uniform(0, 1)
-                        await asyncio.sleep(wait)
+                        last_error = e
+                        await asyncio.sleep(_backoff(attempt, e))
                     else:
                         # e.g. 404 from a retired model: say why, or every verdict is silently INCONCLUSIVE
                         logger.warning(
@@ -194,8 +240,8 @@ class ForensicAnalyst:
                     logger.warning("LLM call failed (model=%s): %s | pair=%s", self.model, e, pair.pair_id)
                     return self._fallback_report(pair.pair_id, str(e))
 
-            logger.warning("LLM call failed after %d attempts (model=%s) | pair=%s",
-                           self.max_retries, self.model, pair.pair_id)
+            logger.warning("LLM call failed after %d attempts (model=%s): %s | pair=%s",
+                           self.max_retries, self.model, last_error, pair.pair_id)
             return self._fallback_report(pair.pair_id, "max retries exceeded")
 
     def _build_prompt(self, pair: PairInput) -> list[dict[str, str]]:
