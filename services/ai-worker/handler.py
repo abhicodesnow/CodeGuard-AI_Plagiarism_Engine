@@ -6,18 +6,18 @@ job into a batch and calls :func:`handle_pair_batch` with them. For each job:
 1. Parse the events (shared contract: shared/schemas.py) and drop duplicates.
    Pairs that already have a report (redelivered after a restart) are only
    marked done again, never re-analysed.
-2. Group pairs into similarity groups ("cheating rings") with the deduplicator.
-   Only the most similar pair of each group goes to the LLM.
-3. For each group: fetch both submissions' documents from MinIO, analyse the
-   representative pair (a long document is cut down to the passages the
-   hash-worker matched), store its report, then store an inherited report for
-   every other pair of the group (no extra LLM call).
-4. Flag pairs a person should check (review.py): very similar pairs the AI
-   did not call plagiarism, and files that look like they address the AI.
-5. Mark the group's pairs done. Once every pair of the job has a report, the
-   job becomes COMPLETE (report_store.mark_pairs_done).
+2. For each pair, most similar first: fetch both submissions' documents from
+   MinIO and ask the LLM for the pair's own verdict (a long document is cut
+   down to the passages the hash-worker matched). No pair borrows another
+   pair's verdict. Pairs the hash-worker ranked beyond ``max_pairs_per_job``
+   (LLM_MAX_PAIRS_PER_JOB) get no LLM call; their report says why.
+3. Flag pairs a person should check (review.py): pairs without an AI verdict,
+   very similar pairs the AI did not call plagiarism, and files that look like
+   they address the AI.
+4. Store each report and mark the pair done. Once every pair of the job has a
+   report, the job becomes COMPLETE (report_store.mark_pairs_done).
 
-Groups are processed concurrently; ForensicAnalyst's semaphore and rate
+Pairs are processed concurrently; ForensicAnalyst's semaphore and rate
 limiter bound the number of LLM calls in flight.
 """
 
@@ -49,7 +49,6 @@ def _ensure_shared_on_path() -> None:
 
 _ensure_shared_on_path()
 
-from deduplicator import build_synthetic_report, deduplicate_pairs  # noqa: E402
 from forensic_analyst import ForensicAnalyst, ForensicReport, PairInput  # noqa: E402
 from kafka_client import PermanentFailure  # noqa: E402
 from review import review_reasons  # noqa: E402
@@ -72,6 +71,9 @@ class AIWorkerConfig:
     # A pair at least this similar that the AI does not call plagiarism is
     # flagged for human review (review.py).
     review_similarity: float = 0.9
+    # LLM calls per job, the most similar pairs first (the hash-worker's rank);
+    # the rest get no AI verdict and are flagged for review. 0: no limit.
+    max_pairs_per_job: int = 50
 
 
 class ReportSink(Protocol):
@@ -178,7 +180,6 @@ def build_report_document(
     source_b: str,
     *,
     model: str | None,
-    group_size: int,
     config: AIWorkerConfig,
 ) -> dict[str, Any]:
     """The JSON stored at reports/{jobId}/{pairId}.json for an analysed pair.
@@ -201,9 +202,6 @@ def build_report_document(
         "raw_llm_response":       report.raw_llm_response,
         "file_a_diff":            truncate_source(source_a, config.report_source_chars),
         "file_b_diff":            truncate_source(source_b, config.report_source_chars),
-        "isRepresentative":       True,
-        "representativePairId":   event.pairId,
-        "groupSize":              group_size,
         "model":                  None if report.is_fallback else model,
         "generatedAt":            time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         "needs_review":           False,
@@ -215,14 +213,8 @@ def flag_for_review(
     doc: dict[str, Any],
     sources: dict[str, str],
     config: AIWorkerConfig,
-    *,
-    inherited_from: dict[str, Any] | None = None,
 ) -> None:
-    """Set ``needs_review`` / ``review_reasons`` on a report document.
-
-    ``inherited_from`` is the representative's document when *doc* inherits
-    its verdict: if that pair was flagged for its code, so is this one.
-    """
+    """Set ``needs_review`` / ``review_reasons`` on a report document."""
     reasons = review_reasons(
         verdict=str(doc.get("verdict", "")),
         is_fallback=bool(doc.get("is_fallback")),
@@ -230,14 +222,6 @@ def flag_for_review(
         sources=sources,
         review_similarity=config.review_similarity,
     )
-    if inherited_from is not None and any(
-        "prompt injection" in r for r in inherited_from.get("review_reasons", [])
-    ):
-        reasons.append(
-            "The verdict is inherited from "
-            f"{inherited_from.get('fileAName')} \u2194 {inherited_from.get('fileBName')}, "
-            "whose code looks like it addresses the AI reviewer."
-        )
     doc["needs_review"] = bool(reasons)
     doc["review_reasons"] = reasons
 
@@ -287,11 +271,10 @@ async def handle_pair_batch(
         doc = {
             "schemaVersion": REPORT_SCHEMA_VERSION, "pairId": pair_id, "jobId": job_id,
             **dataclasses.asdict(fallback),
-            "isRepresentative": True, "representativePairId": pair_id, "groupSize": 2,
             "generatedAt": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-            "needs_review": False, "review_reasons": [],
         }
         doc.pop("pair_id", None)
+        flag_for_review(doc, {}, config)
         await asyncio.to_thread(sink.store_report, job_id, pair_id, doc)
         await asyncio.to_thread(sink.mark_pairs_done, job_id, [pair_id])
 
@@ -323,16 +306,13 @@ async def _process_job(
         if not events:
             return
 
-    by_id = {e.pairId: e for e in events}
-    dedup = deduplicate_pairs([dataclasses.asdict(e) for e in events])
-
-    groups: dict[str, list[str]] = defaultdict(list)   # representative → member pair IDs
-    for pair_id, rep_id in dedup.ring_map.items():
-        groups[rep_id].append(pair_id)
-
+    # Most similar first: if the LLM's quota runs out mid-job, the pairs that
+    # matter most already have their verdicts.
+    events = sorted(events, key=lambda e: (-e.similarityScore, e.pairId))
+    cap = config.max_pairs_per_job
     logger.info(
-        "Analysing job=%s | pairs=%d | groups=%d (LLM calls)",
-        job_id, len(events), len(groups),
+        "Analysing job=%s | pairs=%d (each its own LLM call%s)",
+        job_id, len(events), f", ranks 1-{cap} only" if cap > 0 else "",
     )
 
     # Each source is fetched once per batch, even if it appears in many pairs.
@@ -345,82 +325,61 @@ async def _process_job(
             )
         return await source_tasks[object_key]
 
-    async def process_group(rep_id: str) -> None:
-        rep = by_id[rep_id]
-        member_ids = groups[rep_id]
-        group_files = {
-            name for pid in member_ids for name in (by_id[pid].fileAName, by_id[pid].fileBName)
-        }
-
+    async def process_pair(event: SuspiciousPairEvent) -> None:
         source_a, source_b = await asyncio.gather(
-            get_source(rep.fileAObjectKey), get_source(rep.fileBObjectKey),
+            get_source(event.fileAObjectKey), get_source(event.fileBObjectKey),
         )
         missing = [
-            name for name, src in ((rep.fileAName, source_a), (rep.fileBName, source_b))
+            name for name, src in ((event.fileAName, source_a), (event.fileBName, source_b))
             if not src
         ]
         if missing:
             report = analyst.fallback_report(
-                rep_id, f"source code could not be loaded for {', '.join(missing)}",
+                event.pairId, f"source code could not be loaded for {', '.join(missing)}",
+            )
+        elif cap > 0 and event.rank > cap:      # rank 0: an older hash-worker's event
+            report = analyst.fallback_report(
+                event.pairId,
+                f"the AI reviews the {cap} most similar pairs of a job (LLM_MAX_PAIRS_PER_JOB) "
+                f"and this pair is number {event.rank}",
             )
         else:
             report = await analyst.analyse(PairInput(
-                pair_id=rep_id,
-                file_a=rep.fileAName,
-                file_b=rep.fileBName,
+                pair_id=event.pairId,
+                file_a=event.fileAName,
+                file_b=event.fileBName,
                 source_a=excerpt_source(
-                    source_a or "", [(m["startA"], m["endA"]) for m in rep.matches],
+                    source_a or "", [(m["startA"], m["endA"]) for m in event.matches],
                     config.max_source_chars,
                 ),
                 source_b=excerpt_source(
-                    source_b or "", [(m["startB"], m["endB"]) for m in rep.matches],
+                    source_b or "", [(m["startB"], m["endB"]) for m in event.matches],
                     config.max_source_chars,
                 ),
-                similarity=rep.similarityScore,
-                containment=rep.containmentScore,
+                similarity=event.similarityScore,
+                containment=event.containmentScore,
             ))
 
-        rep_doc = build_report_document(
-            rep, report, source_a or "", source_b or "",
-            model=analyst.model, group_size=len(group_files), config=config,
+        doc = build_report_document(
+            event, report, source_a or "", source_b or "", model=analyst.model, config=config,
         )
         flag_for_review(
-            rep_doc, {rep.fileAName: source_a or "", rep.fileBName: source_b or ""}, config,
+            doc, {event.fileAName: source_a or "", event.fileBName: source_b or ""}, config,
         )
-        await asyncio.to_thread(sink.store_report, job_id, rep_id, rep_doc)
-
-        for pair_id in member_ids:
-            if pair_id == rep_id:
-                continue
-            member = by_id[pair_id]
-            doc = build_synthetic_report(dataclasses.asdict(member), rep_doc, len(group_files))
-            doc.update(pair_details(member))
-            src_a, src_b = await asyncio.gather(
-                get_source(member.fileAObjectKey), get_source(member.fileBObjectKey),
-            )
-            doc["file_a_diff"] = truncate_source(src_a or "", config.report_source_chars)
-            doc["file_b_diff"] = truncate_source(src_b or "", config.report_source_chars)
-            flag_for_review(
-                doc, {member.fileAName: src_a or "", member.fileBName: src_b or ""}, config,
-                inherited_from=rep_doc,
-            )
-            await asyncio.to_thread(sink.store_report, job_id, pair_id, doc)
-
-        status, done, total = await asyncio.to_thread(sink.mark_pairs_done, job_id, member_ids)
+        await asyncio.to_thread(sink.store_report, job_id, event.pairId, doc)
+        status, done, total = await asyncio.to_thread(sink.mark_pairs_done, job_id, [event.pairId])
         logger.info(
             "[ai-worker] %s → %s (%.2f)%s%s | job=%s %s %d/%d",
-            rep_id, report.verdict, report.confidence,
-            f" +{len(member_ids) - 1} inherited" if len(member_ids) > 1 else "",
-            " | needs review" if rep_doc["needs_review"] else "",
+            event.pairId, report.verdict, report.confidence,
+            " | no AI verdict" if report.is_fallback else "",
+            " | needs review" if doc["needs_review"] else "",
             job_id, status, done, total,
         )
 
-    # Let every group finish before surfacing an error, so a retry of the batch
-    # never races with groups still running from this attempt.
-    results = await asyncio.gather(
-        *(process_group(rep_id) for rep_id in groups), return_exceptions=True,
-    )
+    # Let every pair finish before surfacing an error, so a retry of the batch
+    # never races with pairs still running from this attempt.
+    results = await asyncio.gather(*(process_pair(e) for e in events), return_exceptions=True)
     errors = [r for r in results if isinstance(r, BaseException)]
     if errors:
-        logger.error("job=%s: %d of %d groups failed", job_id, len(errors), len(groups))
+        logger.error("job=%s: %d of %d pairs failed", job_id, len(errors), len(events))
         raise errors[0]

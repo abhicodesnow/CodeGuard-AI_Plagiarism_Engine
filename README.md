@@ -15,7 +15,7 @@ Upload a ZIP of a class's C/C++ submissions, and optionally the starter code han
 - **Shared code that isn't copying is left out.** The starter code's fingerprints are removed, and so is code so many submissions share that it must be boilerplate.
 - **Every pair is scored exactly.** Similarity, 2|A∩B| / (|A| + |B|), decides the flag (at 0.40 by default). Containment, how much of the smaller submission is in the other, is reported alongside it.
 
-Flagged pairs go to the ai-worker, which asks an LLM for a forensic report on each: is it plagiarism, and which obfuscations (renamed variables, reordered code, …) were used. The web UI follows the job live, then shows the flagged pairs as a graph. A pair's report shows the two submissions side by side, with the matching passages highlighted.
+Flagged pairs go to the ai-worker, which asks an LLM for a forensic report on each pair, judged on that pair's own code: is it plagiarism, and which obfuscations (renamed variables, reordered code, …) were used. The most similar pairs go first, up to `LLM_MAX_PAIRS_PER_JOB` per job; a pair without an AI verdict (beyond that limit, or when the LLM is unreachable) is flagged for human review instead of borrowing another pair's verdict. The web UI follows the job live, then shows the flagged pairs as a graph. A pair's report shows the two submissions side by side, with the matching passages highlighted.
 
 On a labelled benchmark of four assignments (33 submissions, 11 copies) the defaults flag 10 of the 11 copies and no independent pair, with or without starter code. The corpus is small and synthetic, so treat that as a regression check, not a promise: [services/hash-worker/calibration](services/hash-worker/calibration/README.md) has the details, and `make calibrate` reruns it.
 
@@ -121,6 +121,7 @@ Set these in `.env`; `docker compose` passes them to the services. The service h
 | LLM_MAX_SOURCE_CHARS | ai-worker | 4000 | Characters of each submission sent to the LLM: all of it when it fits, else its matching passages with a few lines around each |
 | REPORT_SOURCE_CHARS | ai-worker | 20000 | Characters of each submission a report keeps for the side-by-side view. Matches past the cut aren't highlighted |
 | LLM_REVIEW_SIMILARITY | ai-worker | 0.9 | Pairs at least this similar whose verdict isn't LIKELY_PLAGIARISM are flagged "needs review" (as are pairs whose code seems to address the AI reviewer) |
+| LLM_MAX_PAIRS_PER_JOB | ai-worker | 50 | LLM calls per job, the most similar pairs first. The rest get no AI verdict and are flagged "needs review". 0: no limit |
 | MINIO_ACCESS_KEY | all | codeguard | MinIO access key (also the MinIO root user) |
 | MINIO_SECRET_KEY | all | codeguard-secret-change-in-prod | MinIO secret key (also the MinIO root password) |
 | MINIO_IMAGE / MC_IMAGE | compose | codeguard-minio, built from `infra/minio` | Images for the `minio` and `minio-init` services. Set both to use MinIO images you already have (`minio-init` needs one with `mc`) |

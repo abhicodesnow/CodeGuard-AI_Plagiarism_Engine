@@ -126,8 +126,9 @@ export default function Home() {
           </h1>
           <p className="text-zinc-400 text-base md:text-lg max-w-2xl">
             Every student&apos;s submission is compared with every other by AST
-            fingerprints, with the starter code and common boilerplate left out,
-            and an LLM reviews every suspicious pair.
+            fingerprints, with the starter code and common boilerplate left out.
+            An LLM then reviews each suspicious pair on its own, the most similar
+            first; any it doesn&apos;t reach are marked for human review.
           </p>
         </div>
 

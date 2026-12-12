@@ -61,12 +61,12 @@ def test_progress_then_complete(r, job):
     status = r.hgetall(f"job:{job}:status")
     assert status["progress"] == "79"          # 70 + floor(29 * 1/3)
     assert status["pairs_done"] == "1"
-    assert status["message"] == "AI analysis: 1/3 pairs analysed"
+    assert status["message"] == "AI analysis: 1/3 pairs reported"
 
     event = json.loads(sub.get_message(timeout=1)["data"])
     assert event == {
         "jobId": job, "status": "AI_ANALYSIS", "progress": 79,
-        "message": "AI analysis: 1/3 pairs analysed", "timestamp": status["updated_at"],
+        "message": "AI analysis: 1/3 pairs reported", "timestamp": status["updated_at"],
     }
 
     # Redelivered pair: not double-counted

@@ -19,8 +19,6 @@ dependencies = [
     # Redis client (report refs, job progress, pub/sub)
     "redis==5.0.4",
 
-    # Graph algorithms: groups of related pairs (deduplicator.py)
-    "networkx==3.3",
 
     # .env loading for local runs
     "python-dotenv==1.0.1",
@@ -43,7 +41,6 @@ dev = [
 # shared/schemas.py is found through the repo layout (see handler.py).
 [tool.setuptools]
 py-modules = [
-    "deduplicator",
     "forensic_analyst",
     "handler",
     "kafka_client",

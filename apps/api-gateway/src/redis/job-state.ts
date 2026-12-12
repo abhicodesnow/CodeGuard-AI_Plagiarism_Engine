@@ -45,6 +45,8 @@ export interface JobPairRecord {
   confidence:         number | null;
   reportKey:          string | null;
   needsReview:        boolean;
+  /** True when the pair has no AI verdict; null before its report (or from an older ai-worker) */
+  isFallback:         boolean | null;
 }
 
 export async function initJobStatus(
@@ -168,6 +170,7 @@ export async function getJobPairDetails(jobId: string): Promise<JobPairRecord[]>
       confidence:         toNumber(r.confidence),
       reportKey:          r.objectKey ?? null,
       needsReview:        r.needsReview === '1',
+      isFallback:         r.isFallback === undefined ? null : r.isFallback === '1',
     };
   });
 }

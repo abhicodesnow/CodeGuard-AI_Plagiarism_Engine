@@ -12,8 +12,7 @@ test('test_submissions_files_and_filtered_code', () => {
     baseCodeFingerprints: 79,
     commonFingerprints: 1,
     suspiciousPairCount: 1,
-    pairsAnalyzed: 1,
-  }, '3.2s')).toEqual([
+  }, '3.2s', 1)).toEqual([
     '6 submissions (9 files)',
     '2 skipped',
     'starter code: 79 fingerprints ignored',
@@ -21,6 +20,11 @@ test('test_submissions_files_and_filtered_code', () => {
     '1/1 pairs analysed by AI',
     'took 3.2s',
   ]);
+});
+
+test('test_pairs_without_an_ai_verdict_are_not_counted_as_analysed', () => {
+  // 3 flagged pairs: 1 reviewed by the AI, 2 reported without an AI verdict
+  expect(jobStats({ ...base, suspiciousPairCount: 3 }, null, 1)).toEqual(['1/3 pairs analysed by AI']);
 });
 
 test('test_nothing_known_yet', () => {

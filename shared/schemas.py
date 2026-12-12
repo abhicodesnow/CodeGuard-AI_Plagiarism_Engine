@@ -106,6 +106,10 @@ class SuspiciousPairEvent:
     # Matching passages: lines startA–endA of A match lines startB–endB of B
     # (1-based, inclusive), in A's order.
     matches: list[dict[str, int]] = field(default_factory=list)
+    # The pair's place in the job's pairs, most similar first (1-based); the
+    # ai-worker gives AI verdicts to the first LLM_MAX_PAIRS_PER_JOB. 0: unknown
+    # (an event from a hash-worker older than this field).
+    rank: int = 0
 
     @classmethod
     def create(
@@ -126,6 +130,7 @@ class SuspiciousPairEvent:
         matched_lines_a: int = 0,
         matched_lines_b: int = 0,
         matches: list[dict[str, int]] | None = None,
+        rank: int = 0,
     ) -> SuspiciousPairEvent:
         """Factory method with sensible defaults."""
         return cls(
@@ -150,6 +155,7 @@ class SuspiciousPairEvent:
             matchedLinesA=matched_lines_a,
             matchedLinesB=matched_lines_b,
             matches=[dict(m) for m in matches or []],
+            rank=rank,
         )
 
     @classmethod
@@ -194,6 +200,7 @@ class SuspiciousPairEvent:
             matchedLinesA=_int(payload.get("matchedLinesA")),
             matchedLinesB=_int(payload.get("matchedLinesB")),
             matches=parse_matches(payload.get("matches")),
+            rank=_int(payload.get("rank")),
         )
 
 

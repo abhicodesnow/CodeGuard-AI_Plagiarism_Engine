@@ -210,8 +210,8 @@ def read_starter_code(
     return files
 
 
-def pair_event(job_id: str, flagged: FlaggedPair) -> SuspiciousPairEvent:
-    """The SUSPICIOUS_PAIR event of a flagged pair of submissions."""
+def pair_event(job_id: str, flagged: FlaggedPair, rank: int = 0) -> SuspiciousPairEvent:
+    """The SUSPICIOUS_PAIR event of a flagged pair; ``rank`` is its place, most similar first."""
     longest = sorted(flagged.matches, key=lambda m: m.a_end - m.a_start, reverse=True)
     kept = sorted(longest[:MAX_MATCHES_PER_PAIR], key=lambda m: (m.a_start, m.b_start))
     return SuspiciousPairEvent.create(
@@ -230,6 +230,7 @@ def pair_event(job_id: str, flagged: FlaggedPair) -> SuspiciousPairEvent:
         matched_lines_a=flagged.matched_lines_a,
         matched_lines_b=flagged.matched_lines_b,
         matches=[m.as_event() for m in kept],
+        rank=rank,
     )
 
 
@@ -340,7 +341,8 @@ def run_hash_stage(
         submissions, params=params, base_files=base_files, skipped=skipped, files_parsed=parsed,
     )
     flagged = flag_pairs(analysis, threshold)
-    pairs = [pair_event(job_id, f) for f in flagged]
+    # flag_pairs returns the most similar first: that order is the pairs' rank
+    pairs = [pair_event(job_id, f, rank) for rank, f in enumerate(flagged, 1)]
 
     # ── Persist ──────────────────────────────────────────────────────
     # Documents of flagged submissions go to the reports bucket for the

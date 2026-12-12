@@ -198,6 +198,7 @@ export const resolvers = {
         confidence:         pair.confidence,
         forensicReportKey:  pair.reportKey,
         needsReview:        pair.needsReview,
+        isFallback:         pair.isFallback,
       }));
     },
   },

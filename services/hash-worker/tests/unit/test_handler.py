@@ -166,6 +166,7 @@ class TestSuspiciousPairs:
 
         [pair] = _produced(mock_kafka_client)
         assert set(pair) == set(SUSPICIOUS_PAIR_FIELDS)
+        assert pair["rank"] == 1
         assert pair["schemaVersion"] == SUSPICIOUS_PAIR_SCHEMA_VERSION == 2
         assert pair["eventType"] == "SUSPICIOUS_PAIR"
         assert pair["jobId"] == JOB
@@ -179,6 +180,22 @@ class TestSuspiciousPairs:
         assert pair["sharedFingerprints"] >= 10
         assert 0 < pair["matchedLinesA"] <= pair["linesA"]
         assert 0 < pair["matchedLinesB"] <= pair["linesB"]
+
+    async def test_pairs_are_ranked_most_similar_first(
+        self, mock_kafka_client: MagicMock, mock_state_manager: MagicMock,
+        mock_minio_client: MagicMock, valid_job_payload: dict[str, object],
+    ) -> None:
+        # dan hands in alice's code too: three flagged pairs
+        mock_minio_client.objects["test.zip"] = {**mock_minio_client.objects["test.zip"], "dan/main.cpp": ALICE}
+        await _run(valid_job_payload, mock_kafka_client, mock_state_manager, mock_minio_client)
+
+        pairs = _produced(mock_kafka_client)
+        assert len(pairs) == 3
+        assert [p["rank"] for p in pairs] == [1, 2, 3]
+        scores = [p["similarityScore"] for p in pairs]
+        assert scores == sorted(scores, reverse=True)
+        assert {pairs[0]["fileAName"], pairs[0]["fileBName"]} == {"alice", "dan"}   # the exact copy
+        assert SuspiciousPairEvent.from_payload(pairs[2]).rank == 3
 
     async def test_matches_are_line_ranges_the_ai_worker_accepts(
         self, mock_kafka_client: MagicMock, mock_state_manager: MagicMock,

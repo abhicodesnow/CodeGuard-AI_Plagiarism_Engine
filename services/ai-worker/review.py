@@ -2,6 +2,8 @@
 
 A pair gets ``needs_review`` (with human-readable ``review_reasons``) when:
 
+* it has no AI verdict (no LLM configured or reachable, its source missing,
+  or beyond the job's LLM_MAX_PAIRS_PER_JOB most similar pairs);
 * its structural similarity is very high (>= ``review_similarity``, default
   0.9) but the AI did not say LIKELY_PLAGIARISM: either the model saw
   something the hash-worker could not, or it was talked out of the verdict;
@@ -101,13 +103,15 @@ def review_reasons(
     """Reasons a person should check this pair; empty if none.
 
     Args:
-        verdict:           The pair's (possibly inherited) verdict.
+        verdict:           The pair's verdict.
         is_fallback:       True when no AI verdict was produced.
         similarity:        The pair's own structural similarity (0.0–1.0).
         sources:           File name → source code of the pair's two files.
         review_similarity: Similarity from which a non-plagiarism verdict is flagged.
     """
     reasons: list[str] = []
+    if is_fallback:
+        reasons.append("The AI did not review this pair: check it by hand.")
     if not is_fallback and verdict != "LIKELY_PLAGIARISM" and similarity >= review_similarity:
         label = _VERDICT_LABELS.get(verdict, verdict)
         reasons.append(

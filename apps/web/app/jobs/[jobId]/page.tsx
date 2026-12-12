@@ -27,7 +27,6 @@ const GET_JOB_DASHBOARD = gql`
       baseCodeFingerprints
       commonFingerprints
       suspiciousPairCount
-      pairsAnalyzed
     }
     suspiciousPairs(jobId: $jobId) {
       pairId
@@ -38,6 +37,7 @@ const GET_JOB_DASHBOARD = gql`
       verdict
       confidence
       needsReview
+      isFallback
     }
   }
 `;
@@ -78,9 +78,11 @@ export default function JobPage({ params }: { params: { jobId: string } }) {
   );
 
   const reviewCount = pairs.filter((p) => p.verdict && p.needsReview).length;
+  // Pairs with a verdict of the AI's own (a fallback report has none)
+  const aiVerdicts = pairs.filter((p) => p.verdict && !p.isFallback).length;
   const isTerminal = job?.status === "COMPLETE" || job?.status === "FAILED";
   const took = isTerminal ? elapsed(job) : null;
-  const stats = jobStats(job, took);
+  const stats = jobStats(job, took, aiVerdicts);
 
   useEffect(() => {
     if (isTerminal) {

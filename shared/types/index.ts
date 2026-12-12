@@ -78,6 +78,8 @@ export interface SuspiciousPairEvent {
   matchedLinesA: number;              // Lines of each document inside a match
   matchedLinesB: number;
   matches: MatchRange[];              // Matching passages in A's order (at most 200, the longest)
+  rank: number;                       // Place among the job's pairs, most similar first (1-based);
+                                      // the ai-worker reviews the first LLM_MAX_PAIRS_PER_JOB
 }
 
 // ── Topic: forensic-results ────────────────────────────────────────────────
@@ -261,8 +263,10 @@ export interface SuspiciousPair {
   /** Set once the ai-worker has stored this pair's report */
   verdict?: Verdict | null;
   confidence?: number | null;
-  /** True when a person should check the AI verdict (see ForensicReport.review_reasons) */
+  /** True when a person should check the pair (see ForensicReport.review_reasons) */
   needsReview?: boolean | null;
+  /** True when the pair has no AI verdict of its own (ForensicReport.is_fallback) */
+  isFallback?: boolean | null;
 }
 
 /** JSON stored at reports/{jobId}/{pairId}.json in the reports bucket. */
@@ -296,7 +300,10 @@ export interface ForensicReport {
   file_b_diff?: string;
   /** True when no LLM verdict was produced (LLM unreachable/unconfigured, source missing) */
   is_fallback?: boolean;
-  /** False when the verdict was inherited from the representative pair of a similarity group */
+  /**
+   * Only in reports stored before every pair got its own AI verdict: false when
+   * the verdict was inherited from the most similar pair of a group.
+   */
   isRepresentative?: boolean;
   representativePairId?: string;
   groupSize?: number;

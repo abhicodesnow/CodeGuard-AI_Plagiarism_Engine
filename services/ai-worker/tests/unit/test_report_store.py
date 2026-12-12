@@ -110,18 +110,20 @@ class TestStoreReport:
 
     @patch("report_store.get_minio")
     @patch("report_store.get_redis")
-    def test_redis_ref_carries_the_review_flag(self, mock_redis_fn, mock_minio_fn):
-        """The gateway lists pairs from Redis: needsReview must be there."""
+    def test_redis_ref_carries_the_review_and_fallback_flags(self, mock_redis_fn, mock_minio_fn):
+        """The gateway lists pairs from Redis: needsReview and isFallback must be there."""
         from report_store import store_report
         mock_minio_fn.return_value = MagicMock()
         mock_redis = MagicMock()
         mock_redis_fn.return_value = mock_redis
 
-        store_report("job-001", "pair-abc", {**SAMPLE_REPORT, "needs_review": True})
-        assert mock_redis.hset.call_args.kwargs["mapping"]["needsReview"] == "1"
+        store_report("job-001", "pair-abc", {**SAMPLE_REPORT, "needs_review": True, "is_fallback": True})
+        mapping = mock_redis.hset.call_args.kwargs["mapping"]
+        assert (mapping["needsReview"], mapping["isFallback"]) == ("1", "1")
 
-        store_report("job-001", "pair-abc", dict(SAMPLE_REPORT))
-        assert mock_redis.hset.call_args.kwargs["mapping"]["needsReview"] == "0"
+        store_report("job-001", "pair-abc", {**SAMPLE_REPORT, "is_fallback": False})
+        mapping = mock_redis.hset.call_args.kwargs["mapping"]
+        assert (mapping["needsReview"], mapping["isFallback"]) == ("0", "0")
 
     @patch("report_store.get_minio")
     @patch("report_store.get_redis")

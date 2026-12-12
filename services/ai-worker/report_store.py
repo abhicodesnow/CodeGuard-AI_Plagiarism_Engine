@@ -77,11 +77,11 @@ local message
 if total > 0 and done >= total then
   new_status = 'COMPLETE'
   progress = 100
-  message = 'Complete: ' .. total .. ' suspicious pairs analysed'
+  message = 'Complete: ' .. total .. ' suspicious pairs reported'
 else
   local start = tonumber(ARGV[4])
   progress = start + math.floor((99 - start) * done / math.max(total, 1))
-  message = 'AI analysis: ' .. done .. '/' .. total .. ' pairs analysed'
+  message = 'AI analysis: ' .. done .. '/' .. total .. ' pairs reported'
 end
 redis.call('HSET', KEYS[1], 'status', new_status, 'progress', tostring(progress),
            'message', message, 'updated_at', ARGV[2], 'pairs_done', tostring(done))
@@ -394,6 +394,7 @@ def _write_report_ref_to_redis(
             "verdict":    str(report.get("verdict", "UNKNOWN")),
             "confidence": str(report.get("confidence", 0.0)),
             "needsReview": "1" if report.get("needs_review") else "0",
+            "isFallback": "1" if report.get("is_fallback") else "0",
             "storedAt":   time.strftime("%Y-%m-%dT%H:%M:%SZ"),
         })
         r.expire(key, REPORT_TTL)

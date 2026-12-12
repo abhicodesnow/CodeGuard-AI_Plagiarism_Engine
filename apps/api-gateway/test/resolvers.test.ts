@@ -158,7 +158,7 @@ describe('queries', () => {
     });
     fake.hashes.set('job:job-1:report:p1', {
       verdict: 'LIKELY_PLAGIARISM', confidence: '0.9', objectKey: 'reports/job-1/p1.json',
-      needsReview: '0',
+      needsReview: '0', isFallback: '0',
     });
     // An older record (schema 1): none of the new fields, and a list that isn't JSON
     fake.hashes.set('job:job-1:pair:p2', {
@@ -168,6 +168,7 @@ describe('queries', () => {
     const result = await run(`{ suspiciousPairs(jobId: "job-1") {
       pairId fileAName fileBName similarityScore containmentScore sharedFingerprints
       filesA filesB linesA linesB matchedLinesA matchedLinesB verdict forensicReportKey needsReview
+      isFallback
     } }`);
 
     expect(result.errors).toBeUndefined();
@@ -178,12 +179,13 @@ describe('queries', () => {
         filesA: ['main.cpp', 'main_old.cpp'], filesB: ['main.cpp', 'stats.h'],
         linesA: 87, linesB: 48, matchedLinesA: 76, matchedLinesB: 39,
         verdict: 'LIKELY_PLAGIARISM', forensicReportKey: 'reports/job-1/p1.json', needsReview: false,
+        isFallback: false,
       },
       {
         pairId: 'p2', fileAName: 'a.cpp', fileBName: 'b.cpp', similarityScore: 0.5,
         containmentScore: null, sharedFingerprints: null, filesA: [], filesB: [],
         linesA: null, linesB: null, matchedLinesA: null, matchedLinesB: null,
-        verdict: null, forensicReportKey: null, needsReview: false,
+        verdict: null, forensicReportKey: null, needsReview: false, isFallback: null,
       },
     ]);
   });

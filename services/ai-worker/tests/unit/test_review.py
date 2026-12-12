@@ -67,10 +67,14 @@ def test_very_similar_pair_the_ai_cleared_is_flagged():
 @pytest.mark.parametrize("kwargs", [
     {"verdict": "LIKELY_PLAGIARISM"},       # AI agrees with the hash stage
     {"similarity": 0.85},                   # below the review threshold
-    {"is_fallback": True},                  # no AI verdict to doubt
 ])
 def test_unremarkable_pairs_are_not_flagged(kwargs):
     assert _reasons(**kwargs) == []
+
+
+def test_a_pair_without_an_ai_verdict_is_flagged():
+    # No verdict to doubt (so no similarity reason), but nobody has looked at it
+    assert _reasons(is_fallback=True) == ["The AI did not review this pair: check it by hand."]
 
 
 def test_injection_reason_names_the_file_once_with_everything_found():

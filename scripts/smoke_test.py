@@ -51,7 +51,7 @@ query($id: ID!) {
   suspiciousPairs(jobId: $id) {
     pairId fileAName fileBName similarityScore containmentScore sharedFingerprints
     filesA filesB linesA linesB matchedLinesA matchedLinesB
-    verdict forensicReportKey
+    verdict forensicReportKey needsReview isFallback
   }
 }"""
 
@@ -178,6 +178,13 @@ def main() -> int:
           all(p["verdict"] and p["forensicReportKey"] == f"reports/{job_id}/{p['pairId']}.json"
               for p in pairs),
           ", ".join(sorted({p["verdict"] for p in pairs})))
+    check("every pair says whether its verdict is the AI's own",
+          bool(pairs) and all(isinstance(p["isFallback"], bool) for p in pairs),
+          f"{sum(not p['isFallback'] for p in pairs)} AI verdicts, "
+          f"{sum(bool(p['isFallback']) for p in pairs)} without")
+    check("pairs without an AI verdict are flagged for review",
+          all(p["needsReview"] for p in pairs if p["isFallback"]),
+          f"{sum(bool(p['needsReview']) for p in pairs)}/{len(pairs)} need review")
     check("pairsAnalyzed == suspiciousPairCount == pairs",
           job["pairsAnalyzed"] == job["suspiciousPairCount"] == len(pairs),
           f"{job['pairsAnalyzed']}/{job['suspiciousPairCount']}/{len(pairs)}")

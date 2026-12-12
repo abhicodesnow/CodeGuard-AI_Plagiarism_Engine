@@ -13,13 +13,19 @@ export interface JobStatusData {
   baseCodeFingerprints?: number | null;
   commonFingerprints?: number | null;
   suspiciousPairCount?: number | null;
-  pairsAnalyzed?: number | null;
 }
 
 const plural = (n: number, one: string, many = `${one}s`) => `${n} ${n === 1 ? one : many}`;
 
-/** The header's one-line summary of what the scan looked at and left out. */
-export function jobStats(job: JobStatusData | null | undefined, took: string | null): string[] {
+/**
+ * The header's one-line summary of what the scan looked at and left out.
+ * ``aiVerdicts``: flagged pairs that have a verdict of the AI's own.
+ */
+export function jobStats(
+  job: JobStatusData | null | undefined,
+  took: string | null,
+  aiVerdicts = 0,
+): string[] {
   const stats: string[] = [];
   if (job?.totalSubmissions != null) {
     const files = job.totalFiles != null ? ` (${plural(job.totalFiles, "file")})` : "";
@@ -35,7 +41,7 @@ export function jobStats(job: JobStatusData | null | undefined, took: string | n
     stats.push(`common code: ${plural(job.commonFingerprints, "fingerprint")} ignored`);
   }
   if (job?.suspiciousPairCount) {
-    stats.push(`${job.pairsAnalyzed ?? 0}/${job.suspiciousPairCount} pairs analysed by AI`);
+    stats.push(`${aiVerdicts}/${job.suspiciousPairCount} pairs analysed by AI`);
   }
   if (took) stats.push(`took ${took}`);
   return stats;

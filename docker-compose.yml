@@ -358,6 +358,8 @@ services:
       LLM_MAX_TOKENS: ${LLM_MAX_TOKENS:-1000}
       # Pairs this similar whose verdict isn't LIKELY_PLAGIARISM are flagged for review
       LLM_REVIEW_SIMILARITY: ${LLM_REVIEW_SIMILARITY:-0.9}
+      # LLM calls per job, most similar pairs first; the rest are flagged for review (0: no limit)
+      LLM_MAX_PAIRS_PER_JOB: ${LLM_MAX_PAIRS_PER_JOB:-50}
       AI_BATCH_WINDOW_SECONDS: ${AI_BATCH_WINDOW_SECONDS:-2.0}
       AI_MAX_BATCH_SIZE: ${AI_MAX_BATCH_SIZE:-500}
       LOG_LEVEL: ${LOG_LEVEL:-info}

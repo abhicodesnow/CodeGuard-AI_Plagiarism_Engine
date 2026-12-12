@@ -48,7 +48,6 @@ services/ai-worker/
 ├── main.py              # entry point: python main.py --kafka
 ├── kafka_client.py      # consumer loop: batches per job, restart-safe commits
 ├── handler.py           # one batch of pairs: dedupe → LLM → reports → job progress
-├── deduplicator.py      # groups closely related pairs (transitive closure)
 ├── forensic_analyst.py  # the LLM call: prompt, response parsing, fallbacks
 ├── rate_limiter.py      # token bucket for the LLM request rate
 ├── review.py            # flags pairs a person should check (prompt injection, …)

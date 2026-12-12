@@ -36,7 +36,7 @@ USER worker
 # Health check: verify the worker's imports resolve. A missing LLM key is not
 # fatal — the worker logs a warning and stores INCONCLUSIVE fallback reports.
 HEALTHCHECK --interval=30s --timeout=10s --start-period=20s --retries=3 \
-    CMD python -c "import confluent_kafka, openai, minio, redis, networkx, schemas; print('ok')" || exit 1
+    CMD python -c "import confluent_kafka, openai, minio, redis, schemas; print('ok')" || exit 1
 
 # Kafka consumer mode (consumes 'suspicious-pairs')
 CMD ["python", "main.py", "--kafka"]

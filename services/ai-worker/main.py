@@ -17,6 +17,10 @@ LLM configuration (any OpenAI-compatible chat-completions API):
     LLM_REVIEW_SIMILARITY
                     Pairs at least this similar (default 0.9) that the AI does
                     not call plagiarism are flagged for human review.
+    LLM_MAX_PAIRS_PER_JOB
+                    LLM calls per job (default 50): the most similar pairs get
+                    an AI verdict each, the rest are flagged for human review.
+                    0: no limit.
 """
 
 from __future__ import annotations
@@ -134,6 +138,7 @@ def run_kafka_worker() -> int:
         report_source_chars=int(_env("REPORT_SOURCE_CHARS", default="20000")),
         reports_bucket=BUCKET_REPORTS,
         review_similarity=float(_env("LLM_REVIEW_SIMILARITY", default="0.9")),
+        max_pairs_per_job=int(_env("LLM_MAX_PAIRS_PER_JOB", default="50")),
     )
 
     async def handler(payloads: list[dict]) -> None:

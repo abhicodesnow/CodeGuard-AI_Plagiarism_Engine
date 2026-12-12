@@ -109,12 +109,18 @@ export const typeDefs = /* GraphQL */ `
     """MinIO key of the report in the reports bucket (reports/{jobId}/{pairId}.json)."""
     forensicReportKey: String
     """
-    True when a person should check the AI verdict: the pair is very similar
-    but the AI did not call it plagiarism, or a file looks like it addresses
-    the AI grader. The report's review_reasons says which. False until the
-    report is stored.
+    True when a person should check the pair: it has no AI verdict, or it is
+    very similar but the AI did not call it plagiarism, or a file looks like it
+    addresses the AI grader. The report's review_reasons says which. False
+    until the report is stored.
     """
     needsReview: Boolean!
+    """
+    True when the pair has no AI verdict of its own (no LLM configured or
+    reachable, or beyond the job's LLM_MAX_PAIRS_PER_JOB most similar pairs);
+    its verdict is then INCONCLUSIVE. Null until the report is stored.
+    """
+    isFallback: Boolean
   }
 
   """

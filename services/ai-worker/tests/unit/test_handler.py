@@ -95,35 +95,91 @@ async def test_single_pair_is_analysed_with_real_source():
     assert report["verdict"] == "LIKELY_PLAGIARISM"
     assert report["fileAName"] == "alice.cpp"
     assert report["file_a_diff"] == SOURCES["alice.cpp"]
-    assert report["isRepresentative"] is True
+    assert "isRepresentative" not in report          # no pair borrows a verdict
     assert report["model"] == "test-model"
     assert (report["needs_review"], report["review_reasons"]) == (False, [])
     assert sink.done == [p["pairId"]]
 
 
 @pytest.mark.asyncio
-async def test_group_members_inherit_the_representative_verdict():
+async def test_every_pair_gets_its_own_llm_verdict():
+    # alice-bob and bob-carol are copies, alice-carol only looks alike through
+    # bob: it must not borrow their verdict (or their evidence)
     ab = pair("alice.cpp", "bob.cpp", 0.95)
-    ac = pair("alice.cpp", "carol.cpp", 0.80)
+    ac = pair("alice.cpp", "carol.cpp", 0.45)
     bc = pair("bob.cpp", "carol.cpp", 0.85)
     sink, analyst = FakeSink(), make_analyst()
-    analyst.analyse = AsyncMock(return_value=llm_report(ab["pairId"]))
+    verdicts = {ab["pairId"]: "LIKELY_PLAGIARISM", bc["pairId"]: "LIKELY_PLAGIARISM",
+                ac["pairId"]: "POSSIBLE_COINCIDENCE"}
+    analyst.analyse = AsyncMock(side_effect=lambda pi: llm_report(pi.pair_id, verdicts[pi.pair_id]))
 
     await handle_pair_batch([ab, ac, bc], analyst=analyst, sink=sink, config=CONFIG)
 
-    assert analyst.analyse.call_count == 1            # one LLM call for the group
-    assert analyst.analyse.call_args[0][0].pair_id == ab["pairId"]
-    assert set(sink.reports) == {ab["pairId"], ac["pairId"], bc["pairId"]}
-    assert sorted(sink.done) == sorted([ab["pairId"], ac["pairId"], bc["pairId"]])
+    calls = {c.args[0].pair_id: c.args[0] for c in analyst.analyse.call_args_list}
+    assert analyst.analyse.call_count == 3                     # one LLM call per pair
+    assert (calls[ac["pairId"]].file_a, calls[ac["pairId"]].file_b) == ("alice.cpp", "carol.cpp")
+    assert "for (int q = 0; q < k; q++)" in calls[ac["pairId"]].source_b   # carol's own code
+    assert calls[ac["pairId"]].similarity == 0.45
 
-    member = sink.reports[ac["pairId"]]
-    assert member["isRepresentative"] is False
-    assert member["representativePairId"] == ab["pairId"]
-    assert member["verdict"] == "LIKELY_PLAGIARISM"
-    assert member["groupSize"] == 3
-    assert member["file_b_diff"] == SOURCES["carol.cpp"]   # its own source, not the rep's
+    weak = sink.reports[ac["pairId"]]
+    assert weak["verdict"] == "POSSIBLE_COINCIDENCE"           # its own verdict, not bob's pairs'
+    assert weak["file_b_diff"] == SOURCES["carol.cpp"]
+    for p in (ab, ac, bc):
+        assert "isRepresentative" not in sink.reports[p["pairId"]]
+    assert sorted(sink.done) == sorted([ab["pairId"], ac["pairId"], bc["pairId"]])
     # Each source fetched once even though files appear in several pairs
     assert len(sink.fetches) == len(set(sink.fetches)) == 3
+
+
+def ranked(*pairs):
+    """Events ranked 1, 2, ... in the order given, as the hash-worker sends them."""
+    return [
+        dataclasses.asdict(SuspiciousPairEvent.create(JOB, a, b, score, rank=rank))
+        for rank, (a, b, score) in enumerate(pairs, 1)
+    ]
+
+
+@pytest.mark.asyncio
+async def test_pairs_beyond_the_cap_get_no_llm_call_and_need_review():
+    events = ranked(("alice.cpp", "bob.cpp", 0.95), ("bob.cpp", "carol.cpp", 0.85),
+                    ("alice.cpp", "carol.cpp", 0.80))
+    sink, analyst = FakeSink(), make_analyst()
+    analyst.analyse = AsyncMock(side_effect=lambda pi: llm_report(pi.pair_id))
+
+    await handle_pair_batch(
+        events, analyst=analyst, sink=sink,
+        config=dataclasses.replace(CONFIG, max_pairs_per_job=2),
+    )
+
+    assert {c.args[0].pair_id for c in analyst.analyse.call_args_list} == {
+        events[0]["pairId"], events[1]["pairId"],
+    }
+    skipped = sink.reports[events[2]["pairId"]]
+    assert (skipped["verdict"], skipped["is_fallback"], skipped["model"]) == ("INCONCLUSIVE", True, None)
+    assert "2 most similar pairs" in skipped["evidence_summary"]
+    assert "number 3" in skipped["evidence_summary"]
+    assert skipped["needs_review"] is True
+    assert skipped["review_reasons"] == ["The AI did not review this pair: check it by hand."]
+    assert skipped["file_a_diff"] == SOURCES["alice.cpp"]               # its code is still shown
+    assert sorted(sink.done) == sorted(e["pairId"] for e in events)     # the job still completes
+
+
+@pytest.mark.parametrize("rank, cap", [
+    (0, 1),        # an event from a hash-worker that does not rank pairs yet
+    (500, 0),      # LLM_MAX_PAIRS_PER_JOB=0: no limit
+])
+@pytest.mark.asyncio
+async def test_unranked_pairs_and_no_cap_are_analysed(rank, cap):
+    event = dataclasses.asdict(SuspiciousPairEvent.create(JOB, "alice.cpp", "bob.cpp", 0.9, rank=rank))
+    sink, analyst = FakeSink(), make_analyst()
+    analyst.analyse = AsyncMock(return_value=llm_report(event["pairId"]))
+
+    await handle_pair_batch(
+        [event], analyst=analyst, sink=sink, config=dataclasses.replace(CONFIG, max_pairs_per_job=cap),
+    )
+
+    analyst.analyse.assert_called_once()
+    assert sink.reports[event["pairId"]]["is_fallback"] is False
 
 
 MATCHES = [{"startA": 2, "endA": 3, "startB": 2, "endB": 3}]
@@ -142,12 +198,12 @@ async def test_reports_carry_the_hash_workers_matches():
     ab = matched_pair("alice.cpp", "bob.cpp", 0.95)
     ac = matched_pair("alice.cpp", "carol.cpp", 0.80)
     sink, analyst = FakeSink(), make_analyst()
-    analyst.analyse = AsyncMock(return_value=llm_report(ab["pairId"]))
+    analyst.analyse = AsyncMock(side_effect=lambda pi: llm_report(pi.pair_id))
 
     await handle_pair_batch([ab, ac], analyst=analyst, sink=sink, config=CONFIG)
 
-    assert analyst.analyse.call_args[0][0].containment == 0.8
-    for pair_id in (ab["pairId"], ac["pairId"]):          # analysed and inherited alike
+    assert all(c.args[0].containment == 0.8 for c in analyst.analyse.call_args_list)
+    for pair_id in (ab["pairId"], ac["pairId"]):
         report = sink.reports[pair_id]
         assert report["schemaVersion"] == 2
         assert report["matches"] == MATCHES
@@ -196,6 +252,7 @@ async def test_missing_source_gives_fallback_without_llm_call():
     assert report["verdict"] == "INCONCLUSIVE"
     assert "alice.cpp" in report["evidence_summary"]
     assert report["model"] is None
+    assert report["needs_review"] is True             # nobody has judged it yet
     assert sink.done == [p["pairId"]]                 # the job can still complete
 
 
@@ -209,6 +266,7 @@ async def test_without_llm_key_reports_are_fallbacks():
     report = sink.reports[p["pairId"]]
     assert report["is_fallback"] is True
     assert "LLM_API_KEY" in report["evidence_summary"]
+    assert report["needs_review"] is True
     assert report["file_a_diff"] == SOURCES["alice.cpp"]  # code is still shown
     assert sink.done == [p["pairId"]]
 
@@ -236,6 +294,7 @@ async def test_malformed_event_with_ids_still_completes():
 
     assert sink.reports["broken"]["is_fallback"] is True
     assert "malformed" in sink.reports["broken"]["evidence_summary"]
+    assert sink.reports["broken"]["needs_review"] is True
     assert sink.done == ["broken"]
 
 
@@ -248,7 +307,7 @@ async def test_unidentifiable_batch_is_a_permanent_failure():
 
 
 @pytest.mark.asyncio
-async def test_storage_error_propagates_after_other_groups_finish():
+async def test_storage_error_propagates_after_other_pairs_finish():
     ab = pair("alice.cpp", "bob.cpp", 0.95)
     xy = pair("x.cpp", "y.cpp", 0.90)        # independent group
     sources = {
@@ -260,7 +319,7 @@ async def test_storage_error_propagates_after_other_groups_finish():
     with pytest.raises(OSError, match="MinIO down"):
         await handle_pair_batch([ab, xy], analyst=analyst, sink=sink, config=CONFIG)
 
-    # The healthy group was stored and counted; the failed one was not
+    # The healthy pair was stored and counted; the failed one was not
     assert ab["pairId"] in sink.reports
     assert sink.done == [ab["pairId"]]
 
@@ -320,26 +379,20 @@ async def test_very_similar_pair_cleared_by_the_ai_needs_review():
 
 
 @pytest.mark.asyncio
-async def test_injection_attempt_is_flagged_and_spreads_to_inherited_pairs():
+async def test_injection_attempt_flags_the_pairs_with_that_file():
     ab = pair("alice.cpp", "bob.cpp", 0.95)
     ac = pair("alice.cpp", "carol.cpp", 0.80)
     bc = pair("bob.cpp", "carol.cpp", 0.85)
     sources = {f"extracted/{JOB}/{n}": c for n, c in SOURCES.items()}
     sources[f"extracted/{JOB}/alice.cpp"] = INJECTION + SOURCES["alice.cpp"]
     sink, analyst = FakeSink(sources=sources), make_analyst()
-    analyst.analyse = AsyncMock(return_value=llm_report(ab["pairId"]))
+    analyst.analyse = AsyncMock(side_effect=lambda pi: llm_report(pi.pair_id))
 
     await handle_pair_batch([ab, ac, bc], analyst=analyst, sink=sink, config=CONFIG)
 
-    rep = sink.reports[ab["pairId"]]
-    assert rep["needs_review"] is True
-    assert all(r.startswith("alice.cpp ") for r in rep["review_reasons"])
-    # bc has no alice.cpp, but its verdict came from the flagged pair
-    member = sink.reports[bc["pairId"]]
-    assert member["needs_review"] is True
-    assert member["review_reasons"] == [
-        "The verdict is inherited from alice.cpp \u2194 bob.cpp, "
-        "whose code looks like it addresses the AI reviewer."
-    ]
-    # ac contains alice.cpp itself: flagged for its own code too
-    assert any(r.startswith("alice.cpp ") for r in sink.reports[ac["pairId"]]["review_reasons"])
+    for p in (ab, ac):
+        report = sink.reports[p["pairId"]]
+        assert report["needs_review"] is True
+        assert all(r.startswith("alice.cpp ") for r in report["review_reasons"])
+    # bc has its own verdict on code without the injection: nothing to check
+    assert (sink.reports[bc["pairId"]]["needs_review"], sink.reports[bc["pairId"]]["review_reasons"]) == (False, [])

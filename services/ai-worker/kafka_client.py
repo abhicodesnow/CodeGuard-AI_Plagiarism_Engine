@@ -19,9 +19,9 @@ Batch accumulation strategy:
   a job's pairs at once, keyed by jobId, so they share a partition).
 - We accumulate all pairs for a job for BATCH_WINDOW_SECONDS after the last
   pair for that job, then flush the batch to the async handler.
-- This enables transitive closure deduplication: the handler sees ALL pairs
-  for a job simultaneously and can collapse cheating rings before firing LLM calls.
-- Trade-off: 2s added latency per job vs dramatically reduced LLM cost.
+- The handler then sees a job's pairs together: it fetches each submission
+  once for all of its pairs, and the batch is committed once.
+- Trade-off: 2s added latency per job.
 
 Delivery guarantees (at-least-once, nothing skipped):
 - Offsets are committed manually, only after a batch's reports are stored (or
