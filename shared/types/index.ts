@@ -27,7 +27,7 @@ export interface JobCreatedEvent {
   fileCount: number;                  // -1: unknown until the hash-worker reads the ZIP
   similarityThreshold?: number;       // 0.0–1.0; the hash-worker flags pairs at or above it.
                                       // Left out: its default (SUSPICIOUS_PAIR_THRESHOLD, 0.40)
-  baseCodeKey?: string;               // Starter code in the same bucket, a ZIP or one C/C++ file:
+  baseCodeKey?: string;               // Starter code in the same bucket, a ZIP or one source file:
                                       // submissions/{jobId}-base{ext}. Its code is removed from
                                       // every submission before they are compared.
   label?: string;                     // Optional human label (e.g. the uploaded ZIP's name)
@@ -172,7 +172,7 @@ export interface DLQHeaders {
 export const MINIO_PATHS = {
   /** Raw ZIP uploads from the API gateway (submissions bucket) */
   submission: (jobId: string) => `submissions/${jobId}.zip`,
-  /** Starter code uploaded with a job, ".zip" or a C/C++ extension (submissions bucket) */
+  /** Starter code uploaded with a job, ".zip" or a source extension (submissions bucket) */
   baseCode: (jobId: string, extension: string) => `submissions/${jobId}-base${extension.toLowerCase()}`,
   /** Hash-stage result summary (submissions bucket) */
   results: (jobId: string) => `results/${jobId}.json`,

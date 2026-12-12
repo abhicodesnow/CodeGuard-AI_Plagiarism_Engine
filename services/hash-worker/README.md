@@ -1,6 +1,6 @@
 # Codeguard Hash Worker
 
-Finds the students whose code looks copied in a ZIP of C/C++ submissions:
+Finds the students whose code looks copied in a ZIP of C/C++ or Python submissions:
 tree-sitter AST tokens → winnowed fingerprints per submission → starter code and
 common code removed → every pair of submissions scored exactly. Pairs at or above
 the job's threshold go to the ai-worker on the `suspicious-pairs` topic, with
@@ -46,8 +46,9 @@ can drop a disguised copy.
 both documents are chained into passages: line ranges of A that match line
 ranges of B. The report shows them side by side.
 
-The defaults were chosen on a labelled benchmark of four assignments:
-precision 1.00 and recall 0.91 on whole classes, with or without starter code.
+The defaults were chosen on a labelled benchmark of four C++ assignments; a
+fifth, in Python, was added afterwards. On all five: precision 1.00 and recall
+0.93 (13 of 14 copies) on whole classes, with or without starter code.
 [calibration/README.md](calibration/README.md) has the numbers, how the defaults
 were chosen, and what the benchmark doesn't cover. Run it with
 `python scripts/calibrate.py` (`--check` runs in CI).
@@ -128,7 +129,7 @@ That flags alice–bob, the one copy. Without `--base`, dave–erin is flagged t
 all they share is the starter code. `create_integration_fixtures.py --out
 class.zip --starter-out starter.cpp` writes the two files instead, to upload in
 the web UI. `scripts/create_edge_case_zip.py --case <name>` uploads unusual
-classes (a ring of copiers, ZIPs in the ZIP, no C/C++ at all, ...) and prints
+classes (a ring of copiers, ZIPs in the ZIP, no source files at all, ...) and prints
 what each job should end with.
 
 `python scripts/benchmark.py --n 500` times the pipeline on 500 synthetic
@@ -141,10 +142,10 @@ services/hash-worker/
 ├── main.py              # entry point: --kafka (the service) or --zip (one-off run)
 ├── handler.py           # one JOB_CREATED event through the hash stage
 ├── kafka_client.py      # consumer/producer: retries, dead-letter topic, commits
-├── minio_client.py      # streams C/C++ files out of the ZIP, ZIP-bomb limits
+├── minio_client.py      # streams source files (C/C++, Python) out of the ZIP, ZIP-bomb limits
 ├── pipeline.py          # the detection: submissions → filters → scores → flagged pairs
 ├── submissions.py       # grouping files into submissions, their documents and fingerprints
-├── ast_engine.py        # tree-sitter C++ tokenizer (node types and their lines)
+├── ast_engine.py        # tree-sitter tokenizer, C/C++ and Python (node types and their lines)
 ├── winnowing.py         # k-gram hashes and robust winnowing, with positions
 ├── comparator.py        # filters, exact scores of every pair, matching passages
 ├── state.py             # job state in Redis (status hash + pub/sub)

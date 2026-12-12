@@ -108,7 +108,7 @@ def _state(*, handed_off: bool = False, attempt: int = 1) -> MagicMock:
 def _minio() -> MagicMock:
     """Serves the sample class, in which one pair is flagged."""
     minio = MagicMock()
-    minio.stream_cpp_files.return_value = iter([
+    minio.stream_source_files.return_value = iter([
         ZipEntry(filename=path, source_code=source, size_bytes=len(source))
         for path, source in CLASS.items()
     ])
@@ -121,7 +121,7 @@ class TestHandlerRedelivery:
         asyncio.run(handle_job_created(
             dict(PAYLOAD), kafka=kafka, state=state, minio=minio, config=WorkerConfig(),
         ))
-        minio.stream_cpp_files.assert_not_called()
+        minio.stream_source_files.assert_not_called()
         state.update_status.assert_not_called()
         state.start_attempt.assert_not_called()
         kafka.produce_suspicious_pair.assert_not_called()
@@ -139,7 +139,7 @@ class TestHandlerRedelivery:
 
     def test_failed_run_is_not_marked_handed_off(self) -> None:
         state, minio = _state(), _minio()
-        minio.stream_cpp_files.side_effect = RuntimeError("MinIO down")
+        minio.stream_source_files.side_effect = RuntimeError("MinIO down")
         with pytest.raises(RuntimeError):
             asyncio.run(handle_job_created(
                 dict(PAYLOAD), kafka=MagicMock(), state=state, minio=minio, config=WorkerConfig(),
@@ -153,7 +153,7 @@ class TestHandlerRedelivery:
                 dict(PAYLOAD), kafka=MagicMock(), state=state, minio=minio,
                 config=WorkerConfig(max_job_attempts=5),
             ))
-        minio.stream_cpp_files.assert_not_called()
+        minio.stream_source_files.assert_not_called()
         status = state.update_status.call_args
         assert status.args[1].value == "FAILED"
         assert "Gave up after 5 attempts" in status.kwargs["message"]

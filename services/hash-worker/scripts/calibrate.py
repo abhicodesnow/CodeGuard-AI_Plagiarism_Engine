@@ -33,7 +33,7 @@ import submissions  # noqa: E402
 from pipeline import DEFAULT_THRESHOLD, DetectionParams, analyze  # noqa: E402
 
 CORPUS = HERE / "calibration"
-SOURCE_SUFFIXES = {".c", ".cc", ".cpp", ".cxx", ".h", ".hpp"}
+SOURCE_SUFFIXES = set(ast_engine.LANGUAGE_OF_EXTENSION)   # C/C++ and Python
 FLAG_METRIC = "similarity"   # what pipeline.flag_pairs compares with the threshold
 
 

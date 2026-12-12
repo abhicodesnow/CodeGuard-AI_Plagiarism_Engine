@@ -8,7 +8,7 @@
  *           → PassThrough → MinIO putObject (S3 multipart upload)
  *             → codeguard-submissions/submissions/{jobId}.zip
  *       → "baseCode" field (optional): the starter code the instructor handed
- *         out, a ZIP or one C/C++ source file, the same way
+ *         out, a ZIP or one source file (C/C++ or Python), the same way
  *             → codeguard-submissions/submissions/{jobId}-base{.zip|.cpp|...}
  *
  * Memory stays flat whatever the upload size: putObject is given no size, so
@@ -38,8 +38,9 @@ const ZIP_MAGIC = Buffer.from([0x50, 0x4b, 0x03, 0x04]);
 /** Upper bound for the "operations" JSON field (the GraphQL request). */
 const MAX_FIELD_BYTES = 64 * 1024;
 
-/** Starter code other than a ZIP: one source file, as the hash worker reads them. */
-export const SOURCE_EXTENSIONS = ['.cpp', '.cc', '.cxx', '.c', '.h', '.hpp'] as const;
+/** Starter code other than a ZIP: one source file, as the hash worker reads them
+ * (services/hash-worker/ast_engine.py LANGUAGE_OF_EXTENSION). */
+export const SOURCE_EXTENSIONS = ['.cpp', '.cc', '.cxx', '.c', '.h', '.hpp', '.py'] as const;
 
 /** The form's file fields: the class's ZIP and, optionally, the starter code. */
 type FileField = 'file' | 'baseCode';
@@ -130,7 +131,7 @@ export interface ReceiveOptions {
   bucket?: string;
 }
 
-/** The object key of the starter code, or null if *filename* is not a ZIP or a C/C++ file. */
+/** The object key of the starter code, or null if *filename* is not a ZIP or a source file. */
 export function baseCodeKey(jobId: string, filename: string | undefined): string | null {
   const match = /\.[^./\\]+$/.exec(filename ?? '');
   const ext = match ? match[0].toLowerCase() : '';
@@ -251,7 +252,7 @@ export function receiveUpload(
           files.set(field, { objectKey: '', sizeBytes: 0, source: null, sink: null, stored: null });
           fail(new UploadError(
             'INVALID_FILE_TYPE',
-            `The starter code must be a ZIP or one C/C++ source file (${SOURCE_EXTENSIONS.join(', ')})`,
+            `The starter code must be a ZIP or one source file (${SOURCE_EXTENSIONS.join(', ')})`,
           ));
           file.resume();
           return;

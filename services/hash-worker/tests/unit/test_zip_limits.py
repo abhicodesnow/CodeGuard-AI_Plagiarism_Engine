@@ -42,7 +42,7 @@ def _client(zip_bytes: bytes) -> MinIOClient:
 
 def _read(zip_bytes: bytes, limits: ZipLimits | None = None, max_file_bytes: int = 500_000):
     report = ZipReport()
-    entries = list(_client(zip_bytes).stream_cpp_files(
+    entries = list(_client(zip_bytes).stream_source_files(
         "bucket", "key.zip", max_file_bytes=max_file_bytes, limits=limits, report=report,
     ))
     return entries, report

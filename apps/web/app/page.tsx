@@ -3,8 +3,8 @@
 import { useState, useRef } from "react";
 import { useRouter } from "next/navigation";
 
-// What the hash-worker reads from the ZIP (services/hash-worker/minio_client.py)
-const SOURCE_EXTENSIONS = [".c", ".cc", ".cpp", ".cxx", ".h", ".hpp"];
+// What the hash-worker reads from the ZIP (services/hash-worker/ast_engine.py)
+const SOURCE_EXTENSIONS = [".c", ".cc", ".cpp", ".cxx", ".h", ".hpp", ".py"];
 // Starter code: a ZIP or one source file (apps/api-gateway/src/storage/upload.handler.ts)
 const STARTER_ACCEPT = [".zip", ...SOURCE_EXTENSIONS].join(",");
 
@@ -190,7 +190,7 @@ export default function Home() {
                 What to upload
               </span>
               <span className="text-2xl font-bold text-white tracking-tight">
-                A .zip of C/C++
+                A .zip of C/C++ or Python
               </span>
               <span className="text-xs text-zinc-500 mt-2">
                 One folder or .zip per student; a file on its own is one

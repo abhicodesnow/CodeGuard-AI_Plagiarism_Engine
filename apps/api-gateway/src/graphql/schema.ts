@@ -54,7 +54,7 @@ export const typeDefs = /* GraphQL */ `
     of the upload is one student's submission. Null until parsing finishes.
     """
     totalSubmissions: Int
-    """C/C++ files parsed and fingerprinted."""
+    """Source files (C/C++ and Python) parsed and fingerprinted."""
     totalFiles: Int
     """Files skipped (too large, not text, unreadable)."""
     skippedFiles: Int
@@ -179,12 +179,12 @@ export const typeDefs = /* GraphQL */ `
     logout: Boolean!
 
     """
-    Upload a ZIP file of C++ code submissions for plagiarism analysis.
+    Upload a ZIP file of code submissions (C, C++ or Python) for plagiarism analysis.
 
     The ZIP file is passed as a multipart form field named "file". Each
     top-level folder, ZIP or file in it is one student's submission. The
     starter code handed out with the assignment can go in a second field,
-    "baseCode": a ZIP or one C/C++ source file. Code from it is not counted
+    "baseCode": a ZIP or one source file. Code from it is not counted
     as shared between students.
 
     This mutation:

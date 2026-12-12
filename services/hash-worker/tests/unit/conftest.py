@@ -18,7 +18,7 @@ from minio_client import ZipEntry
 
 
 def zip_entries(files: Mapping[str, str]) -> list[ZipEntry]:
-    """What MinIOClient.stream_cpp_files yields for a ZIP holding *files*."""
+    """What MinIOClient.stream_source_files yields for a ZIP holding *files*."""
     return [
         ZipEntry(filename=path, source_code=source, size_bytes=len(source.encode("utf-8")))
         for path, source in files.items()
@@ -55,7 +55,7 @@ def mock_minio_client() -> MagicMock:
     client = MagicMock()
     client.objects = {"test.zip": dict(CLASS)}
 
-    def stream_cpp_files(bucket: str, object_key: str, **_kwargs: object) -> Iterator[ZipEntry]:
+    def stream_source_files(bucket: str, object_key: str, **_kwargs: object) -> Iterator[ZipEntry]:
         files = client.objects[object_key]
         assert isinstance(files, dict), f"{object_key} is not a ZIP"
         return iter(zip_entries(files))
@@ -69,7 +69,7 @@ def mock_minio_client() -> MagicMock:
             size_bytes=len(source.encode("utf-8")),
         )
 
-    client.stream_cpp_files = MagicMock(side_effect=stream_cpp_files)
+    client.stream_source_files = MagicMock(side_effect=stream_source_files)
     client.read_source = MagicMock(side_effect=read_source)
     client.put_json = MagicMock()
     client.put_text = MagicMock()

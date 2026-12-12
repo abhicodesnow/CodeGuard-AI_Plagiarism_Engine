@@ -290,7 +290,7 @@ describe('receiveUpload with starter code ("baseCode")', () => {
     expect(h.store.objects.get('submissions/job-1-base.cpp')?.equals(STARTER)).toBe(true);
   });
 
-  test('starter code that is not a ZIP or a C/C++ file is rejected, and nothing is kept', async () => {
+  test('starter code that is not a ZIP or a source file is rejected, and nothing is kept', async () => {
     const h = await harness();
     const res = await fetch(h.url, {
       method: 'POST',
@@ -303,7 +303,7 @@ describe('receiveUpload with starter code ("baseCode")', () => {
 
     expect(res.status).toBe(415);
     expect(((await res.json()) as { message: string }).message).toMatch(
-      /starter code must be a ZIP or one C\/C\+\+ source file/,
+      /starter code must be a ZIP or one source file \(.*\.py\)/,
     );
     expect(h.store.objects.size).toBe(0);
   });
@@ -361,6 +361,7 @@ test('baseCodeKey keeps the extension the hash worker reads the starter code by'
   expect(baseCodeKey('j', 'starter.zip')).toBe('submissions/j-base.zip');
   expect(baseCodeKey('j', 'lab/Table.HPP')).toBe('submissions/j-base.hpp');
   expect(baseCodeKey('j', 'main.c')).toBe('submissions/j-base.c');
+  expect(baseCodeKey('j', 'lab4/Inventory.PY')).toBe('submissions/j-base.py');
   expect(baseCodeKey('j', 'starter.tar.gz')).toBeNull();
   expect(baseCodeKey('j', 'Makefile')).toBeNull();
   expect(baseCodeKey('j', undefined)).toBeNull();

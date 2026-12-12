@@ -1,4 +1,4 @@
-"""C++ source → tokens (ast_engine) → winnowed fingerprints (winnowing).
+"""C++ and Python source → tokens (ast_engine) → winnowed fingerprints (winnowing).
 
 The real tree-sitter parser, no mocks.
 """
@@ -10,7 +10,7 @@ import re
 
 import pytest
 
-from ast_engine import extract_tokens, extract_tokens_with_errors, tokenize
+from ast_engine import extract_tokens, extract_tokens_with_errors, language_of, tokenize
 from cpp_samples import ALICE
 from winnowing import fingerprint, get_fingerprints, kgram_hashes, winnow
 
@@ -106,6 +106,54 @@ class TestTokens:
 
 def _random_tokens(rng: random.Random, n: int, alphabet: int = 8) -> list[str]:
     return [f"t{rng.randrange(alphabet)}" for _ in range(n)]
+
+
+PY_ORIGINAL = """\
+def average(scores):
+    total = 0
+    for s in scores:
+        total += s
+    return total / len(scores)
+"""
+
+# Renamed, commented and documented: the same program
+PY_DISGUISED = '''\
+"""Grade helpers."""
+
+
+def mean(marks):
+    """The mean mark."""
+    acc = 7  # running sum
+    for m in marks:
+        acc += m
+    # done
+    return acc / len(marks)
+'''
+
+
+class TestPythonTokens:
+    def test_renames_comments_and_docstrings_keep_the_tokens(self) -> None:
+        assert extract_tokens(PY_DISGUISED, "python") == extract_tokens(PY_ORIGINAL, "python")
+
+    def test_a_string_the_code_uses_still_counts(self) -> None:
+        # Only a statement that is nothing but a string is dropped
+        assert "py:string" in extract_tokens('print("hello")\n', "python")
+        assert extract_tokens('"just a string"\n', "python") == ["py:module"]
+
+    def test_python_and_cpp_never_share_a_token(self) -> None:
+        python, cpp = set(extract_tokens(PY_ORIGINAL, "python")), set(extract_tokens(ALICE))
+        assert python and cpp and not python & cpp
+        assert all(t.startswith("py:") for t in python)
+
+    def test_python_syntax_errors_are_flagged_not_raised(self) -> None:
+        assert tokenize("def f(:\n    return 1\n", "python").had_errors
+
+    @pytest.mark.parametrize("path, language", [
+        ("alice/solution.py", "python"), ("x/MAIN.PY", "python"),
+        ("main.cpp", "cpp"), ("util.h", "cpp"), ("legacy.c", "cpp"), ("README", "cpp"),
+    ])
+    def test_the_language_comes_from_the_extension(self, path: str, language: str) -> None:
+        assert language_of(path) == language
 
 
 class TestKgramHashes:

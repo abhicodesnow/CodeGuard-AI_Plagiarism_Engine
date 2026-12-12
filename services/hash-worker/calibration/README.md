@@ -1,6 +1,6 @@
 # Calibration corpus
 
-A small labelled corpus of C++ assignments. It is used to choose the hash-worker's
+A small labelled corpus of four C++ assignments and one Python assignment. It is used to choose the hash-worker's
 default settings and to catch changes that make detection worse
 (`scripts/calibrate.py --check` runs in CI).
 
@@ -10,8 +10,9 @@ default settings and to catch changes that make detection worse
 | `bank` | implement a declared `Account` class | `account.h`, `main.cpp` | 7, of several files each | 3 (a ring of three) |
 | `wordfreq` | most frequent words of the input | none | 8 | 2 |
 | `linkedlist` | six functions of a sorted linked list | `list.cpp` | 9 | 3 |
+| `inventory` (Python) | fill in five functions of an inventory report | `inventory.py` | 8 | 3 |
 
-That makes 33 submissions, 121 pairs of submissions and 11 pairs of copies.
+That makes 41 submissions, 149 pairs of submissions and 14 pairs of copies.
 `labels.json` lists the copies and how each one was disguised:
 
 - variables renamed;
@@ -76,27 +77,32 @@ Whole classes:
 
 | | precision | recall | copies flagged | independent pairs flagged | flags between files of one submission |
 |---|---|---|---|---|---|
-| Before (the previous engine, emulated: every file on its own, k = 5, w = 4, Jaccard ≥ 0.70) | 0.31 | 0.73 | 8/11 | 18 | 1 |
-| Now, starter code uploaded | 1.00 | 0.91 | 10/11 | 0 | never compared |
-| Now, no starter code | 1.00 | 0.91 | 10/11 | 0 | never compared |
-| Starter code, no common-code filter | 1.00 | 1.00 | 11/11 | 0 | never compared |
-| Neither filter | 0.12 | 1.00 | 11/11 | 84 | never compared |
+| Before (the previous engine, emulated: every file on its own, Jaccard ≥ 0.70) | 0.38 | 0.79 | 11/14 | 18 | 1 |
+| Now, starter code uploaded | 1.00 | 0.93 | 13/14 | 0 | never compared |
+| Now, no starter code | 1.00 | 0.93 | 13/14 | 0 | never compared |
+| Starter code, no common-code filter | 1.00 | 1.00 | 14/14 | 0 | never compared |
+| Neither filter | 0.12 | 1.00 | 14/14 | 100 | never compared |
 
 The one missed copy is linkedlist `s04`–`s08` (similarity 0.34). `s08`
 reordered and rewrote `s04` heavily. The weakest copy that is flagged is bank
 `s01`–`s07` (0.45). `s07` copied `s06`, which had copied `s01`, so it is a copy
 of a copy. The strongest independent pair scores 0.26.
 
+`inventory`, the Python assignment, was added after the defaults were chosen
+and played no part in choosing them. Its three copies score 0.68 to 1.00 and
+its 25 independent pairs at most 0.12. It is one small class written for this
+corpus, so it shows the Python path works, not how well it does on real classes.
+
 Every assignment was also cut down to smaller classes of n submissions, in up to
 20 ways each. Precision and recall at the default threshold:
 
 | n | classes | pairs of copies | starter code: precision | recall | no starter code: precision | recall |
 |---|---|---|---|---|---|---|
-| 3 | 80 | 26 | 1.00 | 0.77 | 1.00 | 0.85 |
-| 4 | 80 | 45 | 1.00 | 0.91 | 1.00 | 0.98 |
-| 5 | 80 | 72 | 1.00 | 0.92 | 1.00 | 0.99 |
-| 6 | 67 | 82 | 1.00 | 0.90 | 1.00 | 0.99 |
-| 7 | 49 | 80 | 1.00 | 0.85 | 1.00 | 0.96 |
+| 3 | 100 | 34 | 1.00 | 0.82 | 1.00 | 0.88 |
+| 4 | 100 | 68 | 1.00 | 0.93 | 1.00 | 0.99 |
+| 5 | 100 | 98 | 1.00 | 0.95 | 1.00 | 1.00 |
+| 6 | 87 | 115 | 1.00 | 0.92 | 1.00 | 1.00 |
+| 7 | 57 | 98 | 1.00 | 0.89 | 1.00 | 0.98 |
 
 No independent pair is flagged in any of them. Recall is lowest in classes of 3.
 There, anything all three students have counts as common code, so a copied
@@ -104,8 +110,9 @@ pair loses whatever the third student happens to share with it.
 
 ## How the defaults were chosen
 
-All of these were chosen on this corpus, and the results above are measured on
-the same corpus, so they flatter the defaults somewhat.
+All of these were chosen on the four C++ assignments, and the C++ results above
+are measured on the same assignments, so they flatter the defaults somewhat.
+The figures in this section are from those four assignments.
 
 - **Tokens.** Tokens are tree-sitter syntax node types, so names and literals
   don't matter. Comments are dropped: the previous engine kept them, and
@@ -165,4 +172,5 @@ is well below its similarity.
 3. Add the assignment to `labels.json`: its task, its starter folder (or `null`),
    and every group of students who copied, with how they did it.
 
-`scripts/calibrate.py` picks up `.c`, `.cc`, `.cpp`, `.cxx`, `.h` and `.hpp` files.
+`scripts/calibrate.py` picks up the files the hash-worker reads: `.c`, `.cc`,
+`.cpp`, `.cxx`, `.h`, `.hpp` and `.py`.

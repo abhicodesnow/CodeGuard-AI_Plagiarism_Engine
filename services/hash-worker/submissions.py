@@ -24,7 +24,7 @@ import logging
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 
-from ast_engine import tokenize
+from ast_engine import language_of, tokenize
 from winnowing import fingerprint
 
 logger = logging.getLogger(__name__)
@@ -132,7 +132,7 @@ def build_submission(
         text = _text_of(source)
         parts.append(text)
 
-        stream = tokenize(source)
+        stream = tokenize(source, language_of(path))
         if stream.had_errors:
             sub.syntax_error_files.append(path)
         for h, pos in fingerprint(stream.types, k, w):
@@ -155,6 +155,6 @@ def build_submission(
 def fingerprint_files(files: Mapping[str, str], *, k: int, w: int) -> set[int]:
     """All fingerprint hashes of some files (used for the starter code)."""
     hashes: set[int] = set()
-    for source in files.values():
-        hashes.update(h for h, _ in fingerprint(tokenize(source).types, k, w))
+    for path, source in files.items():
+        hashes.update(h for h, _ in fingerprint(tokenize(source, language_of(path)).types, k, w))
     return hashes

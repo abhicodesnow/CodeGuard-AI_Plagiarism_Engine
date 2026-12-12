@@ -35,6 +35,15 @@
         {"members": ["s04", "s08"], "how": "s08 is s04 with the functions in another order, while loops as for loops and comparisons rewritten"},
         {"members": ["s06", "s09"], "how": "s09 is s06 padded with helper functions nobody calls and debug output"}
       ]
+    },
+    "inventory": {
+      "task": "Python: read 'item quantity price' lines and report the total stock value, the most valuable item, the items running low and every item by value. Students fill in five functions of a program they are given.",
+      "starter": "starter",
+      "copies": [
+        {"members": ["s01", "s06"], "how": "s06 is s01 with every name changed and comments and docstrings added"},
+        {"members": ["s02", "s07"], "how": "s07 is s02 with the functions in reverse order, names changed and a few lines rewritten (a length check as 'if not', two statements merged)"},
+        {"members": ["s03", "s08"], "how": "s08 is s03 with its while loops rewritten as for loops, debug output and a function nobody calls"}
+      ]
     }
   }
 }

@@ -179,9 +179,9 @@ def _client(data: bytes) -> MinIOClient:
 
 
 class TestMinIOClient:
-    def test_stream_cpp_files_opens_inner_zips(self) -> None:
+    def test_stream_source_files_opens_inner_zips(self) -> None:
         upload = _zip({"alice.zip": _zip({"main.cpp": SOURCE}), "bob.cpp": SOURCE})
-        entries = list(_client(upload).stream_cpp_files("bucket", "job.zip"))
+        entries = list(_client(upload).stream_source_files("bucket", "job.zip"))
         assert _names(entries) == ["alice/main.cpp", "bob.cpp"]
 
     def test_read_source_reads_one_file(self) -> None:

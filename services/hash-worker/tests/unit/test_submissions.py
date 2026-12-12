@@ -112,6 +112,61 @@ class TestBuildSubmission:
         assert sub.token_count == len(tokenize(ALICE)) + len(tokenize("int main( {"))
 
 
+PY_ALICE = """\
+def average(scores):
+    total = 0
+    for s in scores:
+        total += s
+    return total / len(scores)
+
+
+def best(scores):
+    top = scores[0]
+    for s in scores:
+        if s > top:
+            top = s
+    return top
+"""
+
+PY_BOB = '''\
+"""My own work, honest."""
+
+
+def mean(marks):
+    acc = 0  # sum
+    for m in marks:
+        acc += m
+    return acc / len(marks)
+
+
+def highest(marks):
+    best_so_far = marks[0]
+    for m in marks:
+        if m > best_so_far:
+            best_so_far = m
+    return best_so_far
+'''
+
+
+class TestLanguages:
+    def test_a_python_copy_matches_its_original(self) -> None:
+        alice = build_submission("alice", {"stats.py": PY_ALICE}, k=K, w=W)
+        bob = build_submission("bob", {"grades.py": PY_BOB}, k=K, w=W)
+        assert alice.hashes and alice.fingerprint_set() == bob.fingerprint_set()
+        assert 1 <= min(bob.start_lines) and max(bob.end_lines) <= bob.line_count
+
+    def test_python_never_matches_cpp(self) -> None:
+        python = build_submission("p", {"stats.py": PY_ALICE}, k=K, w=W)
+        cpp = build_submission("c", {"main.cpp": ALICE}, k=K, w=W)
+        assert python.hashes and cpp.hashes
+        assert not python.fingerprint_set() & cpp.fingerprint_set()
+
+    def test_starter_code_is_read_in_its_own_language(self) -> None:
+        sub = build_submission("alice", {"stats.py": PY_ALICE}, k=K, w=W)
+        assert fingerprint_files({"starter.py": PY_ALICE}, k=K, w=W) == sub.fingerprint_set()
+        assert not fingerprint_files({"starter.cpp": PY_ALICE}, k=K, w=W) & sub.fingerprint_set()
+
+
 class TestFingerprintFiles:
     def test_the_union_of_every_files_fingerprints(self) -> None:
         files = {"main.cpp": BOB_MAIN, "stats.h": BOB_STATS}

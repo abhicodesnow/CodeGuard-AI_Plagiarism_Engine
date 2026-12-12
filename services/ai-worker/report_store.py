@@ -219,7 +219,7 @@ def store_report(
 
 def fetch_source_from_minio(object_key: str, bucket: str | None = None) -> str:
     """
-    Fetch raw C++ source code from MinIO.
+    Fetch a submission's source code (its document) from MinIO.
 
     The hash worker uploads the source of every flagged file to
     extracted/{jobId}/{filename} in the codeguard-reports bucket.

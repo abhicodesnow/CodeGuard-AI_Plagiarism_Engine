@@ -93,7 +93,7 @@ class TestPayload:
             await _run(payload, mock_kafka_client, mock_state_manager, mock_minio_client,
                        WorkerConfig(threshold=0.9))
 
-        args = mock_minio_client.stream_cpp_files.call_args
+        args = mock_minio_client.stream_source_files.call_args
         assert args.args[:2] == ("custom-bucket", "submissions/job-evt.zip")
         assert spy.call_args.args[1] == pytest.approx(0.42)
 
@@ -120,7 +120,7 @@ class TestUnusableUploads:
         mock_minio_client: MagicMock, valid_job_payload: dict[str, object],
     ) -> None:
         mock_minio_client.objects["test.zip"] = {}
-        with pytest.raises(ValueError, match=r"No C/C\+\+ files"):
+        with pytest.raises(ValueError, match="No source files"):
             await _run(valid_job_payload, mock_kafka_client, mock_state_manager, mock_minio_client)
         assert _statuses(mock_state_manager).count(JobStatus.FAILED) == 1
 
@@ -151,7 +151,7 @@ class TestUnusableUploads:
         self, mock_kafka_client: MagicMock, mock_state_manager: MagicMock,
         mock_minio_client: MagicMock, valid_job_payload: dict[str, object],
     ) -> None:
-        mock_minio_client.stream_cpp_files.side_effect = ZipRejected("not a valid ZIP file")
+        mock_minio_client.stream_source_files.side_effect = ZipRejected("not a valid ZIP file")
         with pytest.raises(ZipRejected):
             await _run(valid_job_payload, mock_kafka_client, mock_state_manager, mock_minio_client)
         assert _last_status(mock_state_manager).kwargs["message"] == "ZIP rejected: not a valid ZIP file"
@@ -349,7 +349,7 @@ class TestStarterCode:
         payload = {**valid_job_payload, "baseCodeKey": "submissions/test-job-001-base.zip"}
         await _run(payload, mock_kafka_client, mock_state_manager, mock_minio_client)
 
-        keys = [c.args[1] for c in mock_minio_client.stream_cpp_files.call_args_list]
+        keys = [c.args[1] for c in mock_minio_client.stream_source_files.call_args_list]
         assert keys == ["test.zip", "submissions/test-job-001-base.zip"]
         mock_kafka_client.produce_suspicious_pair.assert_not_called()
 
@@ -381,25 +381,25 @@ class TestStarterCode:
     ) -> None:
         mock_minio_client.objects["submissions/test-job-001-base.zip"] = {}
         payload = {**valid_job_payload, "baseCodeKey": "submissions/test-job-001-base.zip"}
-        with pytest.raises(ValueError, match="no C/C\\+\\+ source files"):
+        with pytest.raises(ValueError, match="no source files"):
             await _run(payload, mock_kafka_client, mock_state_manager, mock_minio_client)
         last = _last_status(mock_state_manager)
         assert last.args[1] == JobStatus.FAILED
-        assert last.kwargs["message"].startswith("The starter code ZIP has no C/C++ source files")
+        assert last.kwargs["message"].startswith("The starter code ZIP has no source files")
         mock_kafka_client.produce_job_complete.assert_not_called()
 
     async def test_a_rejected_starter_zip_fails_the_job(
         self, mock_kafka_client: MagicMock, mock_state_manager: MagicMock,
         mock_minio_client: MagicMock, valid_job_payload: dict[str, object],
     ) -> None:
-        serve = mock_minio_client.stream_cpp_files.side_effect
+        serve = mock_minio_client.stream_source_files.side_effect
 
         def stream(bucket: str, key: str, **kwargs: object):  # noqa: ANN202
             if key.endswith("-base.zip"):
                 raise ZipRejected("not a valid ZIP file")
             return serve(bucket, key, **kwargs)
 
-        mock_minio_client.stream_cpp_files.side_effect = stream
+        mock_minio_client.stream_source_files.side_effect = stream
         payload = {**valid_job_payload, "baseCodeKey": "submissions/test-job-001-base.zip"}
         with pytest.raises(ZipRejected):
             await _run(payload, mock_kafka_client, mock_state_manager, mock_minio_client)

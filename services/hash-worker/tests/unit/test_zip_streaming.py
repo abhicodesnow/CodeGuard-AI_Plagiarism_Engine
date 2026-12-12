@@ -1,4 +1,4 @@
-"""MinIOClient.stream_cpp_files: which ZIP members become C/C++ sources.
+"""MinIOClient.stream_source_files: which ZIP members become sources (C/C++ and Python).
 
 The MinIO download is mocked with an in-memory ZIP (see test_zip_limits.py for
 ZIP bombs and malformed archives).
@@ -33,13 +33,13 @@ def _mock_get_object(zip_bytes: bytes) -> MagicMock:
     return response
 
 
-class TestZipEntrySkipsNonCpp:
-    """Only C/C++ source files should be yielded from the ZIP."""
+class TestZipEntrySkipsNonSource:
+    """Only source files (C/C++ and Python) should be yielded from the ZIP."""
 
-    def test_zip_entry_skips_non_cpp(self) -> None:
+    def test_zip_entry_skips_non_source(self) -> None:
         zip_bytes = _make_zip({
             "readme.txt": "hello world",
-            "script.py": "print('hi')",
+            "notes.md": "# notes",
             "solution.cpp": "int main() { return 0; }",
         })
 
@@ -47,7 +47,7 @@ class TestZipEntrySkipsNonCpp:
         client._client = MagicMock()
         client._client.get_object.return_value = _mock_get_object(zip_bytes)
 
-        entries = list(client.stream_cpp_files("test-bucket", "test.zip"))
+        entries = list(client.stream_source_files("test-bucket", "test.zip"))
 
         assert len(entries) == 1
         assert entries[0].filename == "solution.cpp"
@@ -66,7 +66,7 @@ class TestZipEntrySkipsOversized:
         client._client.get_object.return_value = _mock_get_object(zip_bytes)
 
         entries = list(
-            client.stream_cpp_files("test-bucket", "test.zip", max_file_bytes=1000),
+            client.stream_source_files("test-bucket", "test.zip", max_file_bytes=1000),
         )
         assert len(entries) == 0
 
@@ -89,10 +89,21 @@ class TestZipEntryExtendsFileTypes:
         client._client = MagicMock()
         client._client.get_object.return_value = _mock_get_object(zip_bytes)
 
-        entries = list(client.stream_cpp_files("test-bucket", "test.zip"))
+        entries = list(client.stream_source_files("test-bucket", "test.zip"))
         filenames = {e.filename for e in entries}
 
         assert filenames == {"main.cpp", "header.h", "impl.cc", "source.cxx", "template.hpp", "legacy.c"}
+
+    def test_accepts_python(self) -> None:
+        zip_bytes = _make_zip({"alice/solution.py": "print('hi')\n", "alice/notes.txt": "x"})
+
+        client = MinIOClient.__new__(MinIOClient)
+        client._client = MagicMock()
+        client._client.get_object.return_value = _mock_get_object(zip_bytes)
+
+        assert [e.filename for e in client.stream_source_files("test-bucket", "test.zip")] == [
+            "alice/solution.py",
+        ]
 
 
 class TestZipEntrySkipsMacOSMetadata:
@@ -109,7 +120,7 @@ class TestZipEntrySkipsMacOSMetadata:
         client._client = MagicMock()
         client._client.get_object.return_value = _mock_get_object(zip_bytes)
 
-        entries = list(client.stream_cpp_files("test-bucket", "test.zip"))
+        entries = list(client.stream_source_files("test-bucket", "test.zip"))
         filenames = [e.filename for e in entries]
 
         assert filenames == ["main.cpp"]

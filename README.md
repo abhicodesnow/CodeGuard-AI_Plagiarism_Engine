@@ -1,6 +1,6 @@
 # CodeGuard
 
-Distributed plagiarism detection system for C/C++ code submissions.
+Distributed plagiarism detection system for C, C++ and Python code submissions.
 
 [![CI](https://github.com/abhicodesnow/CodeGuard-AI_Plagiarism_Engine/actions/workflows/ci.yml/badge.svg)](https://github.com/abhicodesnow/CodeGuard-AI_Plagiarism_Engine/actions/workflows/ci.yml)
 
@@ -8,7 +8,7 @@ Python 3.11 · Node 20 · TypeScript · Kafka · MinIO · Redis · [MIT license]
 
 ## How it works
 
-Upload a ZIP of a class's C/C++ submissions, and optionally the starter code handed out with the assignment, and CodeGuard finds the students whose code looks copied.
+Upload a ZIP of a class's C, C++ or Python submissions, and optionally the starter code handed out with the assignment, and CodeGuard finds the students whose code looks copied.
 
 - **One submission per student.** Each top-level folder of the ZIP (or ZIP inside it, or file on its own) is one student's submission. Its files are compared together, so a student's own files are never compared with each other, and a copy split across several files still matches.
 - **Structure, not text.** The hash-worker parses every file with tree-sitter and fingerprints its AST tokens, so renamed variables, changed comments and reformatting don't hide a copy.
@@ -17,7 +17,7 @@ Upload a ZIP of a class's C/C++ submissions, and optionally the starter code han
 
 Flagged pairs go to the ai-worker, which asks an LLM for a forensic report on each pair, judged on that pair's own code: is it plagiarism, and which obfuscations (renamed variables, reordered code, …) were used. The most similar pairs go first, up to `LLM_MAX_PAIRS_PER_JOB` per job; a pair without an AI verdict (beyond that limit, or when the LLM is unreachable) is flagged for human review instead of borrowing another pair's verdict. Instructors sign in with accounts an administrator makes: a job, its pairs and its reports are visible only to the instructor who uploaded it (and to administrators). The web UI follows the job live, then shows the flagged pairs as a graph. A pair's report shows the two submissions side by side, with the matching passages highlighted.
 
-On a labelled benchmark of four assignments (33 submissions, 11 copies) the defaults flag 10 of the 11 copies and no independent pair, with or without starter code. The corpus is small and synthetic, so treat that as a regression check, not a promise: [services/hash-worker/calibration](services/hash-worker/calibration/README.md) has the details, and `make calibrate` reruns it.
+On a labelled benchmark of five assignments (41 submissions, 14 copies) the defaults flag 13 of the 14 copies and no independent pair, with or without starter code. The defaults were tuned on the four C++ assignments; the Python one was added afterwards, and all three of its copies are flagged. The corpus is small and synthetic, so treat that as a regression check, not a promise: [services/hash-worker/calibration](services/hash-worker/calibration/README.md) has the details, and `make calibrate` reruns it.
 
 ## Architecture
 
@@ -99,7 +99,7 @@ docker compose ps
 ```bash
 make create-user EMAIL=you@school.edu ADMIN=1
 ```
-6. Open http://localhost:3000 and sign in. If the assignment came with starter code, choose it first (a ZIP or one source file). Then upload a ZIP with one folder (or ZIP) per student; `.c .cc .cpp .cxx .h .hpp` files are compared and anything else is skipped. The job page shows progress, then a graph of suspicious pairs. Click an edge to open its report with the matching code highlighted.
+6. Open http://localhost:3000 and sign in. If the assignment came with starter code, choose it first (a ZIP or one source file). Then upload a ZIP with one folder (or ZIP) per student; `.c .cc .cpp .cxx .h .hpp .py` files are compared and anything else is skipped. The job page shows progress, then a graph of suspicious pairs. Click an edge to open its report with the matching code highlighted.
 
    To try it on a sample class of six students, one of whom copied another:
    ```bash
@@ -138,8 +138,8 @@ Set these in `.env`; `docker compose` passes them to the services. The service h
 | MAX_JOB_ATTEMPTS | hash-worker | 5 | A job whose hash stage was cut short this many times (worker crashes) is FAILED |
 | MAX_ZIP_BYTES | hash-worker | 1073741824 (1 GiB) | Largest ZIP the worker downloads |
 | MAX_ZIP_ENTRIES | hash-worker | 50000 | Most entries a ZIP may list |
-| MAX_ZIP_SOURCE_BYTES | hash-worker | 209715200 (200 MiB) | Most C/C++ source decompressed per job |
-| MAX_ZIP_RATIO | hash-worker | 100 | A C/C++ entry of 64 MiB or more that compresses better than this is a ZIP bomb: the job fails |
+| MAX_ZIP_SOURCE_BYTES | hash-worker | 209715200 (200 MiB) | Most source code decompressed per job |
+| MAX_ZIP_RATIO | hash-worker | 100 | A source entry of 64 MiB or more that compresses better than this is a ZIP bomb: the job fails |
 | MAX_NESTED_ZIP_BYTES | hash-worker | 67108864 (64 MiB) | A larger ZIP inside the ZIP is skipped |
 | KAFKA_MAX_POLL_INTERVAL_MS | hash-worker | 3600000 | Longest one job may run before Kafka hands it to another worker |
 | API_MAX_UPLOAD_SIZE_MB | api-gateway | 500 | Largest upload accepted (413 above it) |

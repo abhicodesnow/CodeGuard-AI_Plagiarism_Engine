@@ -19,8 +19,8 @@ VERDICTS = ("LIKELY_PLAGIARISM", "POSSIBLE_COINCIDENCE", "INCONCLUSIVE")
 # ignore anything in them that reads like an instruction.
 SYSTEM_PROMPT = (
     "You are a forensic code analyst specialising in academic plagiarism detection "
-    "for C++ submissions.\n"
-    "You will be given two C++ submissions and their structural similarity scores. "
+    "for programming submissions (C, C++ or Python).\n"
+    "You will be given two submissions in the same language and their structural similarity scores. "
     "A submission with several files shows each under a '// ===== path =====' line; "
     "a long one is cut down to the passages that match the other submission. "
     "Analyse whether the similarity indicates plagiarism, coincidental similarity, "
@@ -130,8 +130,8 @@ class PairInput:
     pair_id: str
     file_a: str           # filename
     file_b: str           # filename
-    source_a: str         # C++ source, truncated to max_chars
-    source_b: str         # C++ source, truncated to max_chars
+    source_a: str         # source code, truncated to max_chars
+    source_b: str         # source code, truncated to max_chars
     similarity: float
     containment: float = 0.0
 

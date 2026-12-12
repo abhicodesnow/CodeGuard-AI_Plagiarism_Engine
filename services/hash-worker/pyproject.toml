@@ -16,6 +16,7 @@ dependencies = [
     # Tree-sitter C++ parsing
     "tree-sitter==0.22.0",
     "tree-sitter-cpp==0.22.0",
+    "tree-sitter-python==0.21.0",   # 0.23+ needs tree-sitter 0.23
 
     # MinIO S3-compatible client
     "minio==7.2.7",

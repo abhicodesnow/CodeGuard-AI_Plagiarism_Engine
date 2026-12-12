@@ -1,7 +1,7 @@
 """MinIO client wrapper for streaming ZIP processing.
 
 Provides a clean interface for:
-- Streaming .cpp/.h/.cc/.cxx/.hpp/.c files from ZIP archives stored in MinIO,
+- Streaming source files (C/C++ and Python, SOURCE_EXTENSIONS) from ZIP archives stored in MinIO,
   and from the ZIPs inside them (one level), with limits that make ZIP bombs
   fail the job instead of the worker
 - Reading a single uploaded source file
@@ -26,10 +26,12 @@ from typing import IO, Any, Iterator
 
 from minio import Minio
 
+from ast_engine import LANGUAGE_OF_EXTENSION
+
 logger = logging.getLogger(__name__)
 
-# Extensions we process. Anything else is silently skipped.
-CPP_EXTENSIONS = frozenset({".cpp", ".h", ".cc", ".cxx", ".hpp", ".c"})
+# Extensions we process (C/C++ and Python, see ast_engine). Anything else is skipped.
+SOURCE_EXTENSIONS = frozenset(LANGUAGE_OF_EXTENSION)
 ZIP_EXTENSION = ".zip"
 
 # A ZIP inside the ZIP that declares at least this size must not expand more
@@ -112,7 +114,7 @@ class ZipEntry:
 
 @dataclass
 class ZipReport:
-    """What stream_cpp_files skipped or decoded with a fallback (filled while iterating)."""
+    """What stream_source_files skipped or decoded with a fallback (filled while iterating)."""
 
     skipped: list[str] = field(default_factory=list)            # "name: reason"
     fallback_decoded: list[str] = field(default_factory=list)   # decoded as Windows-1252
@@ -206,7 +208,7 @@ def read_zip_sources(
     ``.zip``: each one is usually a student's submission.
 
     Filters applied (each skip is recorded in *report*):
-    - Only files matching CPP_EXTENSIONS (.cpp, .h, .cc, .cxx, .hpp, .c)
+    - Only files matching SOURCE_EXTENSIONS (.c .cc .cpp .cxx .h .hpp .py)
     - __MACOSX/ and ._ prefixed entries (macOS ZIP artifacts) are skipped
     - Files larger than *max_file_bytes* are skipped, never decompressed, and so
       are ZIPs inside the ZIP larger than ``limits.max_nested_zip_bytes``
@@ -304,7 +306,7 @@ def _select_entries(
             continue
         raw_name = info.filename
         suffix = os.path.splitext(raw_name)[1].lower()
-        if suffix not in CPP_EXTENSIONS and suffix != ZIP_EXTENSION:
+        if suffix not in SOURCE_EXTENSIONS and suffix != ZIP_EXTENSION:
             continue
 
         name = normalise_member_path(raw_name)
@@ -415,7 +417,7 @@ class MinIOClient:
             secure=secure,
         )
 
-    def stream_cpp_files(
+    def stream_source_files(
         self,
         bucket: str,
         object_key: str,

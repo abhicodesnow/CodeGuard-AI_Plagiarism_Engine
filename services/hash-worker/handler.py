@@ -50,7 +50,7 @@ def _ensure_shared_on_path() -> None:
 
 _ensure_shared_on_path()
 
-from minio_client import MinIOClient, ZipLimits, ZipRejected, ZipReport  # noqa: E402
+from minio_client import SOURCE_EXTENSIONS, MinIOClient, ZipLimits, ZipRejected, ZipReport  # noqa: E402
 from pipeline import (  # noqa: E402
     DEFAULT_THRESHOLD,
     DetectionParams,
@@ -78,7 +78,7 @@ _PRODUCE_TIMEOUT_SECONDS = 30.0
 # matchedLinesA/B still count all of them.
 MAX_MATCHES_PER_PAIR = 200
 
-_SOURCE_KINDS = ".cpp .cc .cxx .c .h .hpp"
+_SOURCE_KINDS = " ".join(sorted(SOURCE_EXTENSIONS))    # ".c .cc .cpp .cxx .h .hpp .py"
 
 
 @dataclass
@@ -192,7 +192,7 @@ def read_starter_code(
         if base_key.lower().endswith(".zip"):
             files = {
                 entry.filename: entry.source_code
-                for entry in minio.stream_cpp_files(
+                for entry in minio.stream_source_files(
                     bucket, base_key,
                     max_file_bytes=config.max_file_bytes, limits=config.zip_limits,
                 )
@@ -204,7 +204,7 @@ def read_starter_code(
         _fail(state, job_id, f"Starter code rejected: {exc}")
         raise
     if not files:
-        message = f"The starter code ZIP has no C/C++ source files ({_SOURCE_KINDS})"
+        message = f"The starter code ZIP has no source files ({_SOURCE_KINDS})"
         _fail(state, job_id, message)
         raise ValueError(f"{message}: {bucket}/{base_key}")
     return files
@@ -273,7 +273,7 @@ def run_hash_stage(
     files: dict[str, str] = {}
     zip_report = ZipReport()
     try:
-        for entry in minio.stream_cpp_files(
+        for entry in minio.stream_source_files(
             bucket, zip_key,
             max_file_bytes=config.max_file_bytes,
             limits=config.zip_limits,
@@ -285,11 +285,11 @@ def run_hash_stage(
         raise
 
     if not files:
-        message = f"No C/C++ source files ({_SOURCE_KINDS}) found in ZIP"
+        message = f"No source files ({_SOURCE_KINDS}) found in ZIP"
         if zip_report.skipped:
             message += f" ({len(zip_report.skipped)} skipped: {zip_report.skipped[0]})"
         _fail(state, job_id, message)
-        raise ValueError(f"No C/C++ files in ZIP: {bucket}/{zip_key}")
+        raise ValueError(f"No source files in ZIP: {bucket}/{zip_key}")
 
     base_files = None
     if base_key:
