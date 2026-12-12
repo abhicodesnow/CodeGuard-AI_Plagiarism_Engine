@@ -336,6 +336,21 @@ async def test_json_mode_is_dropped_when_the_api_rejects_it(analyst, base_pair):
 
 
 @pytest.mark.asyncio
+async def test_invalid_json_generation_is_retried(analyst, base_pair, monkeypatch):
+    monkeypatch.setattr(asyncio, "sleep", AsyncMock())
+    create = analyst.openai_client.chat.completions.create
+    create.side_effect = [
+        _bad_request("Failed to generate JSON. Please adjust your prompt."),
+        get_mock_openai_response(VALID_JSON),
+    ]
+
+    report = await analyst.analyse(base_pair)
+
+    assert report.is_fallback is False
+    assert create.call_count == 2
+
+
+@pytest.mark.asyncio
 async def test_other_bad_requests_still_fall_back(analyst, base_pair, caplog):
     analyst.openai_client.chat.completions.create.side_effect = _bad_request("context too long")
 

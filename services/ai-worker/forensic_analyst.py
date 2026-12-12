@@ -82,6 +82,12 @@ def _rejects_json_mode(exc: openai.APIStatusError) -> bool:
     text = f"{exc} {getattr(exc, 'body', '')}".lower()
     return "response_format" in text or "json_object" in text
 
+
+def _json_generation_failed(exc: openai.APIStatusError) -> bool:
+    """True if the model's JSON came out invalid (Groq: json_validate_failed): worth another try."""
+    text = f"{exc} {getattr(exc, 'body', '')}".lower()
+    return exc.status_code == 400 and ("json_validate_failed" in text or "failed to generate json" in text)
+
 @dataclass
 class PairInput:
     pair_id: str
@@ -174,7 +180,7 @@ class ForensicAnalyst:
                         )
                         self.json_mode = False
                         attempt -= 1          # not the model's fault: retry at once
-                    elif e.status_code >= 500:
+                    elif e.status_code >= 500 or _json_generation_failed(e):
                         wait = (2 ** attempt) + random.uniform(0, 1)
                         await asyncio.sleep(wait)
                     else:
