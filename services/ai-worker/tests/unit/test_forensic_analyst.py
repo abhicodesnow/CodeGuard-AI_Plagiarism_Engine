@@ -336,7 +336,7 @@ async def test_json_mode_is_dropped_when_the_api_rejects_it(analyst, base_pair):
 
 
 @pytest.mark.asyncio
-async def test_other_bad_requests_still_fall_back(analyst, base_pair):
+async def test_other_bad_requests_still_fall_back(analyst, base_pair, caplog):
     analyst.openai_client.chat.completions.create.side_effect = _bad_request("context too long")
 
     report = await analyst.analyse(base_pair)
@@ -344,3 +344,4 @@ async def test_other_bad_requests_still_fall_back(analyst, base_pair):
     assert report.is_fallback is True
     assert "API error 400" in report.evidence_summary
     assert analyst.json_mode is True
+    assert "context too long" in caplog.text            # the failure is logged, not silent

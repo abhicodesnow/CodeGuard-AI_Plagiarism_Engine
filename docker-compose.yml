@@ -285,7 +285,6 @@ services:
     build:
       context: .
       dockerfile: services/hash-worker/Dockerfile
-      target: runtime
     container_name: codeguard-hash-worker
     hostname: hash-worker
     networks: [codeguard-net]
@@ -332,7 +331,6 @@ services:
     build:
       context: .
       dockerfile: services/ai-worker/Dockerfile
-      target: runtime
     container_name: codeguard-ai-worker
     hostname: ai-worker
     networks: [codeguard-net]

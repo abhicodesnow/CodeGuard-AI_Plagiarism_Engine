@@ -178,10 +178,18 @@ class ForensicAnalyst:
                         wait = (2 ** attempt) + random.uniform(0, 1)
                         await asyncio.sleep(wait)
                     else:
+                        # e.g. 404 from a retired model: say why, or every verdict is silently INCONCLUSIVE
+                        logger.warning(
+                            "LLM call failed (model=%s, HTTP %s): %s | pair=%s",
+                            self.model, e.status_code, e.message, pair.pair_id,
+                        )
                         return self._fallback_report(pair.pair_id, f"API error {e.status_code}")
                 except Exception as e:
+                    logger.warning("LLM call failed (model=%s): %s | pair=%s", self.model, e, pair.pair_id)
                     return self._fallback_report(pair.pair_id, str(e))
 
+            logger.warning("LLM call failed after %d attempts (model=%s) | pair=%s",
+                           self.max_retries, self.model, pair.pair_id)
             return self._fallback_report(pair.pair_id, "max retries exceeded")
 
     def _build_prompt(self, pair: PairInput) -> list[dict[str, str]]:
