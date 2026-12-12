@@ -19,21 +19,48 @@ Flagged pairs go to the ai-worker, which asks an LLM for a forensic report on ea
 
 On a labelled benchmark of four assignments (33 submissions, 11 copies) the defaults flag 10 of the 11 copies and no independent pair, with or without starter code. The corpus is small and synthetic, so treat that as a regression check, not a promise: [services/hash-worker/calibration](services/hash-worker/calibration/README.md) has the details, and `make calibrate` reruns it.
 
+## Architecture
+
 ```mermaid
-graph LR
-    A[ZIP upload] --> B[api-gateway]
-    B --> C[MinIO]
-    B --> D[Kafka]
-    D --> E[hash-worker]
-    E --> F[suspicious-pairs topic]
-    F --> G[ai-worker]
-    G --> H[forensic report]
-    H --> I[frontend]
+flowchart TB
+    U(["Instructor"]) -->|"ZIP + starter code"| W["web<br/>Next.js"]
+    W -->|"GraphQL: upload, job status"| G["api-gateway<br/>Node · GraphQL"]
+
+    G -->|"store ZIP"| M[("MinIO<br/>ZIPs · results · reports")]
+    G -->|"job state"| R[("Redis<br/>job status · pub/sub")]
+    G --> T1[["submissions"]]
+
+    T1 --> H["hash-worker<br/>tree-sitter AST · winnowing<br/>starter + boilerplate removal"]
+    H -->|"read ZIP, write results"| M
+    H -->|"progress"| R
+    H --> T2[["suspicious-pairs"]]
+
+    T2 --> A["ai-worker<br/>async, rate-limited"]
+    A <-->|"forensic prompt / verdict"| L["LLM<br/>OpenAI-compatible API"]
+    A -->|"reports"| M
+    A -->|"verdicts, progress"| R
+
+    R -.->|"live updates"| G
+    W -->|"report + matched passages"| M
+    H -.->|"poison messages"| DLQ[["dead-letter"]]
+    A -.-> DLQ
 ```
 
-```text
-ZIP upload → api-gateway → MinIO → Kafka → hash-worker → suspicious-pairs topic → ai-worker → forensic report → frontend
-```
+Kafka topics are drawn as `[[ ]]`. Each stage is a separate consumer group, so the hash-workers and ai-workers scale independently; a message is committed only after its work is stored, so a crashed worker's job is redelivered, not lost.
+
+## Screenshots
+
+**Upload** a ZIP of the class's submissions, and optionally the starter code:
+
+![Upload page](docs/screenshots/upload.png)
+
+**The job page** follows the scan live, then draws every flagged pair as an edge coloured by the AI's verdict:
+
+![Job page with the graph of flagged pairs](docs/screenshots/job-graph.png)
+
+**A pair's report**: the LLM's verdict, confidence and the obfuscations it found, with the matching passages highlighted side by side. Here `i` became `k` and `sum` became `total`, and the copy was still caught:
+
+![Forensic report with the matching passages highlighted](docs/screenshots/report.png)
 
 ## Prerequisites
 
