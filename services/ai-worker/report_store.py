@@ -6,7 +6,7 @@ Responsibilities:
 1. Serialize ForensicReport dict to JSON and store in MinIO
    Path: reports/{jobId}/{pairId}.json
 2. Write report reference to Redis Hash
-   Key: job:{jobId}:report:{pairId}  (7-day TTL)
+   Key: job:{jobId}:report:{pairId}  (90-day TTL, like the report itself)
 3. Publish completion event to Redis Pub/Sub
    Channel: job:{jobId}:events  (consumed by API gateway WebSocket bridge)
 
@@ -44,11 +44,11 @@ _redis: redis_lib.Redis | None = None
 BUCKET_REPORTS    = os.environ.get("MINIO_BUCKET_REPORTS", "codeguard-reports")
 BUCKET_SUBMISSIONS = os.environ.get("MINIO_BUCKET_SUBMISSIONS", "codeguard-submissions")
 
-# Redis TTL for report reference keys (7 days)
-REPORT_TTL = 86_400 * 7
-
-# TTL of the job status hash (same as hash-worker state.py / api-gateway)
-JOB_STATUS_TTL = 86_400
+# A job's Redis records live as long as its reports in MinIO (reports/ expire
+# after 90 days, infra/minio/init-buckets.sh), so a job page never disappears
+# while its reports still exist. Same in hash-worker state.py / api-gateway.
+REPORT_TTL = 86_400 * 90
+JOB_STATUS_TTL = 86_400 * 90
 
 # Progress at which AI analysis starts (mirrors schemas.AI_PROGRESS_START)
 AI_PROGRESS_START = 70
@@ -270,7 +270,7 @@ def update_job_ai_status(
             "message":    message,
             "updated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ"),
         })
-        r.expire(key, 86_400)   # Refresh 24h TTL on every update
+        r.expire(key, JOB_STATUS_TTL)   # refreshed on every update
 
         r.publish(f"job:{job_id}:events", json.dumps({
             "jobId":     job_id,

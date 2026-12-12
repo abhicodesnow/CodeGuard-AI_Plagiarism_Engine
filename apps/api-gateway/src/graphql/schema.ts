@@ -184,7 +184,8 @@ export const typeDefs = /* GraphQL */ `
   type Query {
     """
     Retrieve the current status of a job.
-    Returns null if the job does not exist or has expired (TTL: 24h).
+    Returns null if the job does not exist or has expired (90 days after its
+    last update, like its reports).
     """
     jobStatus(jobId: ID!): Job
 

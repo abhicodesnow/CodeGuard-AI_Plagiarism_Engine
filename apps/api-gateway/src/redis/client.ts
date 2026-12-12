@@ -47,4 +47,6 @@ export const REDIS_KEYS = {
   pairReport: (jobId: string, pairId: string) => `job:${jobId}:report:${pairId}`,
 } as const;
 
-export const JOB_STATUS_TTL = 86_400;  // 24 hours
+// As long as the job's reports in MinIO (reports/ expire after 90 days,
+// infra/minio/init-buckets.sh); same in the hash-worker and the ai-worker.
+export const JOB_STATUS_TTL = 86_400 * 90;

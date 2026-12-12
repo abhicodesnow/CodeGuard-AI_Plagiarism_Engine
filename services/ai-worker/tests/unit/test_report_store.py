@@ -5,6 +5,8 @@ All external dependencies (MinIO, Redis) are mocked.
 Run with: pytest tests/unit/test_report_store.py -v
 """
 import json
+import re
+from pathlib import Path
 
 
 import pytest
@@ -138,7 +140,7 @@ class TestStoreReport:
         mock_redis.expire.assert_called()
         expire_call = mock_redis.expire.call_args_list[0]
         ttl = expire_call[0][1] if len(expire_call[0]) > 1 else expire_call[1].get("time", 0)
-        assert ttl == 86_400 * 7, f"Expected 7-day TTL, got {ttl}"
+        assert ttl == 86_400 * 90, f"Expected 90-day TTL, got {ttl}"
 
     @patch("report_store.get_minio")
     @patch("report_store.get_redis")
@@ -209,3 +211,12 @@ class TestUpdateJobAiStatus:
 def _call_store(job_id: str, pair_id: str) -> str:
     from report_store import store_report
     return store_report(job_id, pair_id, dict(SAMPLE_REPORT))
+
+
+def test_redis_records_live_as_long_as_the_reports():
+    """The job page reads Redis: it must not expire before the reports in MinIO."""
+    from report_store import JOB_STATUS_TTL, REPORT_TTL
+    script = (Path(__file__).resolve().parents[4] / "infra/minio/init-buckets.sh").read_text()
+    rule = re.search(r'"ID": "expire-forensic-reports".*?"Days": (\d+)', script, re.S)
+    assert rule, "the reports lifecycle rule is no longer in init-buckets.sh"
+    assert REPORT_TTL == JOB_STATUS_TTL == int(rule.group(1)) * 86_400

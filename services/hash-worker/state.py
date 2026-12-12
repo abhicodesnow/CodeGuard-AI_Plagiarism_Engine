@@ -52,8 +52,13 @@ class JobStatus(str, Enum):
 
 
 # ── TTL Constants ─────────────────────────────────────────────────────────────
-JOB_STATUS_TTL_SECONDS = 86_400        # 24 hours — refreshed on every update
-JOB_PAIRS_TTL_SECONDS  = 86_400 * 7   # 7 days — AI worker needs these later
+# A job's records live as long as its reports in MinIO (reports/ expire after
+# 90 days, infra/minio/init-buckets.sh), so a job page never disappears while
+# its reports still exist. Same in ai-worker report_store.py and api-gateway
+# redis/client.ts.
+JOB_STATUS_TTL_SECONDS = 86_400 * 90   # refreshed on every update
+JOB_PAIRS_TTL_SECONDS  = 86_400 * 90
+HASH_ATTEMPTS_TTL_SECONDS = 86_400     # retry bookkeeping of the hash stage only
 
 
 class JobStateManager:
@@ -84,7 +89,7 @@ class JobStateManager:
         Redis Hash ``job:{jobId}:status``:
             Fields: status, progress, message, updated_at, job_id, plus any
             ``extra`` fields (e.g. total_files, pairs_total)
-            TTL: refreshed to 24h on every call
+            TTL: refreshed to JOB_STATUS_TTL_SECONDS (90 days) on every call
 
         Pub/Sub ``job:{jobId}:events``:
             Payload: JSON with jobId, status, progress, message, timestamp.
@@ -202,7 +207,7 @@ class JobStateManager:
         key = f"job:{job_id}:hash_attempts"
         pipe = self._client.pipeline(transaction=True)
         pipe.incr(key)
-        pipe.expire(key, JOB_STATUS_TTL_SECONDS)
+        pipe.expire(key, HASH_ATTEMPTS_TTL_SECONDS)
         count, _ = pipe.execute()
         return int(count)
 

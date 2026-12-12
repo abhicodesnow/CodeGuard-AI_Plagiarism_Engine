@@ -3,9 +3,17 @@
 from __future__ import annotations
 
 import json
+import re
+from pathlib import Path
 from unittest.mock import MagicMock, patch
 
-from state import JOB_STATUS_TTL_SECONDS, JobStateManager, JobStatus
+from state import (
+    HASH_ATTEMPTS_TTL_SECONDS,
+    JOB_PAIRS_TTL_SECONDS,
+    JOB_STATUS_TTL_SECONDS,
+    JobStateManager,
+    JobStatus,
+)
 
 # redis.from_url is patched in every test; nothing connects to this.
 REDIS_URL = "redis://localhost:6379"
@@ -35,6 +43,30 @@ class TestStateTTLIsSet:
             manager.update_status("test-456", JobStatus.HASHING, progress=50, message="Computing")
 
             mock_redis.expire.assert_called_once_with("job:test-456:status", JOB_STATUS_TTL_SECONDS)
+
+
+def reports_lifecycle_days() -> int:
+    """Days after which MinIO deletes reports/ (the rule in infra/minio/init-buckets.sh)."""
+    script = (Path(__file__).resolve().parents[4] / "infra/minio/init-buckets.sh").read_text()
+    rule = re.search(r'"ID": "expire-forensic-reports".*?"Days": (\d+)', script, re.S)
+    assert rule, "the reports lifecycle rule is no longer in init-buckets.sh"
+    return int(rule.group(1))
+
+
+class TestRetention:
+    def test_job_records_live_as_long_as_their_reports(self) -> None:
+        # Otherwise a job page disappears while its reports still exist
+        assert JOB_STATUS_TTL_SECONDS == JOB_PAIRS_TTL_SECONDS == reports_lifecycle_days() * 86_400
+
+    def test_the_attempt_counter_stays_short_lived(self) -> None:
+        mock_redis = MagicMock()
+        pipe = mock_redis.pipeline.return_value
+        pipe.execute.return_value = [1, True]
+        with patch("state.redis_lib.from_url", return_value=mock_redis):
+            assert JobStateManager(redis_url=REDIS_URL).start_attempt("job-1") == 1
+
+        pipe.expire.assert_called_once_with("job:job-1:hash_attempts", HASH_ATTEMPTS_TTL_SECONDS)
+        assert HASH_ATTEMPTS_TTL_SECONDS == 86_400
 
 
 class TestStateProgressTracking:
