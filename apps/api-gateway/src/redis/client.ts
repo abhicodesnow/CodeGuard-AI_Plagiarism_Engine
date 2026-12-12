@@ -45,6 +45,10 @@ export const REDIS_KEYS = {
   pairMeta:   (jobId: string, pairId: string) => `job:${jobId}:pair:${pairId}`,
   /** Written by the ai-worker once the report is stored: verdict, confidence, objectKey, needsReview */
   pairReport: (jobId: string, pairId: string) => `job:${jobId}:report:${pairId}`,
+  // Accounts and sessions (auth/accounts.ts)
+  user:          (email: string) => `user:${email}`,
+  session:       (tokenHash: string) => `session:${tokenHash}`,
+  loginFailures: (email: string) => `login_failures:${email}`,
 } as const;
 
 // As long as the job's reports in MinIO (reports/ expire after 90 days,

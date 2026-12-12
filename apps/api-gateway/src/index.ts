@@ -35,6 +35,7 @@ import { getProducer, disconnectProducer } from './kafka/producer.js';
 import { startRedisSubscriber, stopRedisSubscriber } from './redis/subscriber.js';
 import { getMinioClient, BUCKET_SUBMISSIONS } from './storage/minio.client.js';
 import { multipartUpload } from './storage/multipart.middleware.js';
+import { sessionToken, userFromToken } from './auth/accounts.js';
 
 const PORT = parseInt(process.env.PORT ?? '4000', 10);
 
@@ -75,8 +76,10 @@ async function bootstrap() {
   const serverCleanup = useServer(
     {
       schema,
-      context: async () => buildContext({}),
-      onConnect: async () => {
+      // The browser sends the session cookie with the upgrade request
+      context: async (ctx) => buildContext(ctx.extra.request),
+      onConnect: async (ctx) => {
+        if (!(await userFromToken(sessionToken(ctx.extra.request)))) return false;   // 4403 Forbidden
         console.log('[ws] Client connected');
         return true;
       },
@@ -139,7 +142,7 @@ async function bootstrap() {
     corsOptions,
     express.json(),
     expressMiddleware(apolloServer, {
-      context: async ({ req }) => buildContext(req),
+      context: async ({ req, res }) => buildContext(req, res),
     }),
   );
 

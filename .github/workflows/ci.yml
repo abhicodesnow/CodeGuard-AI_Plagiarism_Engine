@@ -101,6 +101,19 @@ jobs:
         run: docker compose up -d --wait
       - name: Validate the infrastructure
         run: bash infra/validate.sh
+      # There is no sign-up: the smoke test signs in as one instructor and
+      # checks that the other can't see its job
+      - name: Create two instructor accounts
+        run: |
+          for who in "" OTHER_; do
+            password=$(openssl rand -hex 16)
+            echo "::add-mask::$password"
+            email="${who:-smoke_}codeguard@example.com"
+            printf '%s' "$password" | docker compose exec -T api-gateway \
+              node dist/cli/create-user.js --email "$email"
+            echo "CODEGUARD_${who}EMAIL=$email" >> "$GITHUB_ENV"
+            echo "CODEGUARD_${who}PASSWORD=$password" >> "$GITHUB_ENV"
+          done
       - name: Upload a sample class with its starter code, follow it to COMPLETE
         run: python3 scripts/smoke_test.py
       - name: Container logs

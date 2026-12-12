@@ -387,6 +387,8 @@ services:
         condition: service_healthy
     environment:
       <<: *infra-env       # MinIO settings for the /api/reports route
+      # The /api/reports route asks the gateway whether the visitor may see a job
+      GATEWAY_INTERNAL_URL: http://api-gateway:4000/graphql
     restart: unless-stopped
 
 # ─────────────────────────────────────────────────────────────────────────────

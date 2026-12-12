@@ -63,8 +63,13 @@ export default function Home() {
       const res = await fetch(uploadUrl, {
         method: "POST",
         body: formData,
+        credentials: "include",   // the session cookie
       });
 
+      if (res.status === 401) {   // the session ended: sign in again
+        router.push("/login?next=/");
+        return;
+      }
       const result = await res.json();
 
       // GraphQL returns HTTP 200 even on errors, so check result.errors first

@@ -51,14 +51,23 @@ const { typeDefs } = await import('../src/graphql/schema.js');
 const { resolvers } = await import('../src/graphql/resolvers/root.js');
 const schema = makeExecutableSchema({ typeDefs, resolvers });
 
+const ADMIN = { id: 'admin-1', email: 'admin@school.edu', role: 'admin' as const };
+const ALICE = { id: 'u-alice', email: 'alice@school.edu', role: 'instructor' as const };
+const BOB = { id: 'u-bob', email: 'bob@school.edu', role: 'instructor' as const };
+type TestUser = typeof ADMIN | typeof ALICE | null;
+
+/** Runs as an admin (who sees every job) unless another user is given. */
 async function run(
   source: string,
   variables: Record<string, unknown> = {},
   upload?: PendingUpload,
+  user: TestUser = ADMIN,
 ) {
   const contextValue = {
     redis: (await import('../src/redis/client.js')).getRedisClient(),
     req: upload ? { __codeguardUpload: upload } : {},
+    user,
+    sessionToken: null,
   };
   return graphql({ schema, source, variableValues: variables, contextValue });
 }
@@ -149,6 +158,7 @@ describe('queries', () => {
   });
 
   test('suspiciousPairs reads the pair fields the hash worker stored', async () => {
+    fake.hashes.set('job:job-1:status', { job_id: 'job-1', status: 'COMPLETE' });
     fake.lists.set('job:job-1:pairs', ['p1', 'p2']);
     fake.hashes.set('job:job-1:pair:p1', {
       pairId: 'p1', fileAName: 'alice', fileBName: 'bob', similarityScore: '0.97',
@@ -188,5 +198,62 @@ describe('queries', () => {
         verdict: null, forensicReportKey: null, needsReview: false, isFallback: null,
       },
     ]);
+  });
+});
+
+
+describe('sign-in and ownership', () => {
+  const job = (id: string, owner?: string) =>
+    fake.hashes.set(`job:${id}:status`, {
+      job_id: id, status: 'COMPLETE', progress: '100', message: 'done',
+      updated_at: '2026-12-11T10:00:00Z', ...(owner ? { owner } : {}),
+    });
+  const STATUS = (id: string) => `{ jobStatus(jobId: "${id}") { jobId } }`;
+
+  test('everything but me needs a signed-in user', async () => {
+    job('job-1', ALICE.id);
+    for (const source of [STATUS('job-1'), '{ suspiciousPairs(jobId: "job-1") { pairId } }']) {
+      const result = await run(source, {}, undefined, null);
+      expect(result.errors?.[0].extensions?.code).toBe('UNAUTHENTICATED');
+    }
+    const upload = pending();
+    const result = await run(UPLOAD, {}, upload, null);
+    expect(result.errors?.[0].extensions?.code).toBe('UNAUTHENTICATED');
+    expect(fake.published).toHaveLength(0);                 // nothing queued
+    expect(upload.claimed).toBe(false);                     // the stored ZIP is removed
+    expect((await run('{ me { email } }', {}, undefined, null)).data?.me).toBeNull();
+  });
+
+  test('the uploader owns the job', async () => {
+    const result = await run(UPLOAD, {}, pending(), ALICE);
+    expect(result.errors).toBeUndefined();
+    expect(fake.hashes.get('job:job-1:status')?.owner).toBe(ALICE.id);
+  });
+
+  test("an instructor sees their own jobs, and nobody else's", async () => {
+    job('mine', ALICE.id);
+    job('theirs', BOB.id);
+    job('legacy');                                          // uploaded before sign-in existed
+    fake.lists.set('job:theirs:pairs', ['p1']);
+    fake.hashes.set('job:theirs:pair:p1', { pairId: 'p1', fileAName: 'a', fileBName: 'b' });
+
+    expect((await run(STATUS('mine'), {}, undefined, ALICE)).data?.jobStatus).toEqual({ jobId: 'mine' });
+    // Someone else's job reads as one that doesn't exist
+    expect((await run(STATUS('theirs'), {}, undefined, ALICE)).data?.jobStatus).toBeNull();
+    expect((await run(STATUS('legacy'), {}, undefined, ALICE)).data?.jobStatus).toBeNull();
+    const pairs = await run('{ suspiciousPairs(jobId: "theirs") { pairId } }', {}, undefined, ALICE);
+    expect(pairs.data?.suspiciousPairs).toEqual([]);
+  });
+
+  test('an admin sees every job', async () => {
+    job('theirs', BOB.id);
+    job('legacy');
+    expect((await run(STATUS('theirs'))).data?.jobStatus).toEqual({ jobId: 'theirs' });
+    expect((await run(STATUS('legacy'))).data?.jobStatus).toEqual({ jobId: 'legacy' });
+  });
+
+  test('me is the signed-in user', async () => {
+    expect((await run('{ me { email role } }', {}, undefined, ALICE)).data?.me)
+      .toEqual({ email: ALICE.email, role: 'instructor' });
   });
 });

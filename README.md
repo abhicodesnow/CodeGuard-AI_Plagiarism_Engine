@@ -15,7 +15,7 @@ Upload a ZIP of a class's C/C++ submissions, and optionally the starter code han
 - **Shared code that isn't copying is left out.** The starter code's fingerprints are removed, and so is code so many submissions share that it must be boilerplate.
 - **Every pair is scored exactly.** Similarity, 2|A∩B| / (|A| + |B|), decides the flag (at 0.40 by default). Containment, how much of the smaller submission is in the other, is reported alongside it.
 
-Flagged pairs go to the ai-worker, which asks an LLM for a forensic report on each pair, judged on that pair's own code: is it plagiarism, and which obfuscations (renamed variables, reordered code, …) were used. The most similar pairs go first, up to `LLM_MAX_PAIRS_PER_JOB` per job; a pair without an AI verdict (beyond that limit, or when the LLM is unreachable) is flagged for human review instead of borrowing another pair's verdict. The web UI follows the job live, then shows the flagged pairs as a graph. A pair's report shows the two submissions side by side, with the matching passages highlighted.
+Flagged pairs go to the ai-worker, which asks an LLM for a forensic report on each pair, judged on that pair's own code: is it plagiarism, and which obfuscations (renamed variables, reordered code, …) were used. The most similar pairs go first, up to `LLM_MAX_PAIRS_PER_JOB` per job; a pair without an AI verdict (beyond that limit, or when the LLM is unreachable) is flagged for human review instead of borrowing another pair's verdict. Instructors sign in with accounts an administrator makes: a job, its pairs and its reports are visible only to the instructor who uploaded it (and to administrators). The web UI follows the job live, then shows the flagged pairs as a graph. A pair's report shows the two submissions side by side, with the matching passages highlighted.
 
 On a labelled benchmark of four assignments (33 submissions, 11 copies) the defaults flag 10 of the 11 copies and no independent pair, with or without starter code. The corpus is small and synthetic, so treat that as a regression check, not a promise: [services/hash-worker/calibration](services/hash-worker/calibration/README.md) has the details, and `make calibrate` reruns it.
 
@@ -95,7 +95,11 @@ docker compose up -d --build
 ```bash
 docker compose ps
 ```
-5. Open http://localhost:3000. If the assignment came with starter code, choose it first (a ZIP or one source file). Then upload a ZIP with one folder (or ZIP) per student; `.c .cc .cpp .cxx .h .hpp` files are compared and anything else is skipped. The job page shows progress, then a graph of suspicious pairs. Click an edge to open its report with the matching code highlighted.
+5. Make your account. There is no sign-up: an administrator makes every instructor's account (`ADMIN=1` sees every job, an instructor only the ones they uploaded; `RESET=1` sets a new password and signs the account out everywhere). The password is asked for, not typed on the command line.
+```bash
+make create-user EMAIL=you@school.edu ADMIN=1
+```
+6. Open http://localhost:3000 and sign in. If the assignment came with starter code, choose it first (a ZIP or one source file). Then upload a ZIP with one folder (or ZIP) per student; `.c .cc .cpp .cxx .h .hpp` files are compared and anything else is skipped. The job page shows progress, then a graph of suspicious pairs. Click an edge to open its report with the matching code highlighted.
 
    To try it on a sample class of six students, one of whom copied another:
    ```bash
@@ -140,7 +144,8 @@ Set these in `.env`; `docker compose` passes them to the services. The service h
 | KAFKA_MAX_POLL_INTERVAL_MS | hash-worker | 3600000 | Longest one job may run before Kafka hands it to another worker |
 | API_MAX_UPLOAD_SIZE_MB | api-gateway | 500 | Largest upload accepted (413 above it) |
 | MINIO_PART_SIZE_MB | api-gateway | 8 | Uploads stream to MinIO in parts of this size (min 5): the memory one upload holds |
-| CORS_ORIGIN | api-gateway | http://localhost:3000 | Origin allowed to call the gateway |
+| CORS_ORIGIN | api-gateway | http://localhost:3000 | Origin allowed to call the gateway (with the session cookie) |
+| GATEWAY_INTERNAL_URL | web (runtime) | http://localhost:4000/graphql | Where the web server asks the gateway whether the visitor may see a report (compose: http://api-gateway:4000/graphql) |
 | NEXT_PUBLIC_API_URL / _WS_URL / _UPLOAD_URL | web (build time) | http://localhost:4000/graphql (ws:// for WS) | Gateway URLs the **browser** calls |
 | BIND_HOST | compose | 127.0.0.1 | Interface the published ports listen on. `0.0.0.0` exposes Kafka, Redis and MinIO too: change the MinIO credentials first |
 
@@ -206,9 +211,11 @@ make lint
 # Precision and recall of the detector on the labelled calibration classes
 make calibrate
 
-# The whole stack: upload a ZIP, follow the job to COMPLETE, check its pairs and reports
+# The whole stack: upload a ZIP, follow the job to COMPLETE, check its pairs and reports.
+# It signs in as an instructor; with a second one it also checks they can't see the job.
 docker compose up -d --build --wait
-python3 scripts/smoke_test.py
+make create-user EMAIL=smoke@example.com
+CODEGUARD_EMAIL=smoke@example.com CODEGUARD_PASSWORD=... python3 scripts/smoke_test.py
 ```
 
 Each Python service has its own virtualenv (`services/<service>/.venv`, set up as in its README); the Makefile uses it when it exists. Integration tests reach the infra through the ports docker compose publishes (Redis on 6380, Kafka on 9093, MinIO on 9000), and fail straight away, saying what to start, if they can't. The smoke test uploads the sample class with its starter code and expects exactly the one copy to be flagged. Without an LLM key it still passes: it checks that every pair gets a verdict and a report, not what the verdict is.

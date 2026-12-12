@@ -23,7 +23,9 @@ vi.mock('../src/redis/job-state.js', () => ({
       ? { jobId, status: 'AI_ANALYSIS', progress: 85, message: 'AI analysis: 2/3', timestamp: '2026-12-05T10:00:00Z' }
       : null,
   initJobStatus: vi.fn(),
-  getJobStatusRecord: vi.fn(),
+  // job-1 belongs to u-1 (ownership is checked on this record)
+  getJobStatusRecord: async (jobId: string) =>
+    jobId === 'job-1' ? { job_id: jobId, status: 'AI_ANALYSIS', owner: 'u-1' } : null,
   getJobPairDetails: vi.fn(),
 }));
 
@@ -142,6 +144,8 @@ describe('GraphQL subscription', () => {
     }
   `);
 
+  const ADMIN = { id: 'admin-1', email: 'admin@school.edu', role: 'admin' };
+
   async function schema() {
     const { typeDefs } = await import('../src/graphql/schema.js');
     const { resolvers } = await import('../src/graphql/resolvers/root.js');
@@ -151,6 +155,7 @@ describe('GraphQL subscription', () => {
   test('streams the current status, then live events, and completes', async () => {
     const result = await subscribe({
       schema: await schema(), document: SUBSCRIPTION, variableValues: { jobId: 'job-1' },
+      contextValue: { user: ADMIN },
     });
     const events = result as AsyncIterableIterator<{ data?: any }>;
     publishJobEvent({
@@ -170,8 +175,25 @@ describe('GraphQL subscription', () => {
   test('an unknown job is a NOT_FOUND GraphQL error', async () => {
     const result = await subscribe({
       schema: await schema(), document: SUBSCRIPTION, variableValues: { jobId: 'nope' },
+      contextValue: { user: ADMIN },
     });
     expect((result as any).errors[0].extensions.code).toBe('NOT_FOUND');
+  });
+
+  test("someone else's job is NOT_FOUND too, and signing in is required", async () => {
+    const stranger = { id: 'u-other', email: 'other@school.edu', role: 'instructor' };
+    const theirs = await subscribe({
+      schema: await schema(), document: SUBSCRIPTION, variableValues: { jobId: 'job-1' },
+      contextValue: { user: stranger },
+    });
+    expect((theirs as any).errors[0].extensions.code).toBe('NOT_FOUND');
+    expect(jobEventBus().listenerCount('job-1')).toBe(0);   // no stream left open
+
+    const anonymous = await subscribe({
+      schema: await schema(), document: SUBSCRIPTION, variableValues: { jobId: 'job-1' },
+      contextValue: { user: null },
+    });
+    expect((anonymous as any).errors[0].extensions.code).toBe('UNAUTHENTICATED');
   });
 });
 

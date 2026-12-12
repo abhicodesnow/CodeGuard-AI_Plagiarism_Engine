@@ -56,3 +56,13 @@ test('test_starter_code_can_be_removed', async () => {
   await waitFor(() => expect(push).toHaveBeenCalled());
   expect(sentForm().get('baseCode')).toBeNull();
 });
+
+test('test_upload_sends_the_session_and_a_401_leads_to_sign_in', async () => {
+  global.fetch = vi.fn().mockResolvedValue({ ok: false, status: 401, json: async () => ({}) });
+  render(<Home />);
+
+  fireEvent.change(screen.getByTestId('submissions-input'), { target: { files: [zip()] } });
+
+  await waitFor(() => expect(push).toHaveBeenCalledWith('/login?next=/'));
+  expect((global.fetch as any).mock.calls[0][1].credentials).toBe('include');
+});

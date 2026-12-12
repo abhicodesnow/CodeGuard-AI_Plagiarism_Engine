@@ -155,9 +155,29 @@ export const typeDefs = /* GraphQL */ `
   }
 
 
+  """An instructor account. Accounts are made by an administrator (make create-user)."""
+  type User {
+    email: String!
+    """instructor: sees the jobs they uploaded. admin: sees every job."""
+    role: String!
+  }
+
+
   # ── Mutations ─────────────────────────────────────────────────────────────────
+  # Everything but login and logout needs a signed-in user (the session cookie
+  # login sets); otherwise it fails with UNAUTHENTICATED.
 
   type Mutation {
+    """
+    Sign in: sets the HttpOnly session cookie (7 days). Fails with
+    UNAUTHENTICATED for a wrong email or password, and TOO_MANY_ATTEMPTS after
+    10 failures in 15 minutes.
+    """
+    login(email: String!, password: String!): User!
+
+    """Sign out: ends the session and clears the cookie."""
+    logout: Boolean!
+
     """
     Upload a ZIP file of C++ code submissions for plagiarism analysis.
 
@@ -182,8 +202,13 @@ export const typeDefs = /* GraphQL */ `
   # ── Queries ───────────────────────────────────────────────────────────────────
 
   type Query {
+    """The signed-in user, or null."""
+    me: User
+
     """
     Retrieve the current status of a job.
+    Only its uploader (or an admin) sees it; for anyone else it is null, as
+    for a job that doesn't exist.
     Returns null if the job does not exist or has expired (90 days after its
     last update, like its reports).
     """

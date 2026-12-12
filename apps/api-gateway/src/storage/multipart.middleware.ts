@@ -8,6 +8,9 @@
  *   3. attaches the stored upload to req.__codeguardUpload,
  *   4. rewrites the request as application/json and passes it on to Apollo.
  *
+ * Only a signed-in user's upload is stored: anyone else gets 401 before a byte
+ * reaches MinIO.
+ *
  * The uploadSubmissions mutation claims the stored ZIP and starter code once
  * the job is queued. Uploads nobody claimed (another operation, invalid
  * input, queueing failed, starter code without a ZIP) are removed as soon as
@@ -24,25 +27,36 @@ import {
   type PendingUpload,
   type ReceivedUpload,
 } from './upload.handler.js';
+import { sessionToken, userFromToken } from '../auth/accounts.js';
 
 export interface MultipartDeps {
   receive: (req: Parameters<typeof receiveUpload>[0], jobId: string) => Promise<ReceivedUpload>;
   remove: (objectKey: string) => Promise<void>;
   newJobId: () => string;
+  /** Whether the request comes from a signed-in user */
+  authenticate: (req: Parameters<RequestHandler>[0]) => Promise<boolean>;
 }
 
 const defaults: MultipartDeps = {
   receive: (req, jobId) => receiveUpload(req, jobId),
   remove: (objectKey) => removeStoredUpload(objectKey),
   newJobId: () => uuidv4(),
+  authenticate: async (req) => (await userFromToken(sessionToken(req))) !== null,
 };
 
 export function multipartUpload(deps: Partial<MultipartDeps> = {}): RequestHandler {
-  const { receive, remove, newJobId } = { ...defaults, ...deps };
+  const { receive, remove, newJobId, authenticate } = { ...defaults, ...deps };
 
   return async (req, res, next) => {
     if (!(req.headers['content-type'] ?? '').includes('multipart/form-data')) {
       next();
+      return;
+    }
+    if (!(await authenticate(req))) {
+      // Don't read the body: close the connection once the answer is sent
+      res.set('Connection', 'close').status(401).json({
+        errors: [{ message: 'Sign in to upload submissions', extensions: { code: 'UNAUTHENTICATED' } }],
+      });
       return;
     }
 

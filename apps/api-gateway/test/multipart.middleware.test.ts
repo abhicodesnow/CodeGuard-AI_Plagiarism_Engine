@@ -22,6 +22,7 @@ afterEach(async () => {
 async function app(
   outcome: () => Promise<ReceivedUpload>,
   claim: boolean,
+  signedIn = true,
 ): Promise<{ url: string; removed: string[]; seen: () => unknown }> {
   const removed: string[] = [];
   let seenBody: unknown = null;
@@ -30,6 +31,7 @@ async function app(
     receive: async (req) => { req.resume(); return outcome(); },
     remove: async (key) => { removed.push(key); },
     newJobId: () => 'job-1',
+    authenticate: async () => signedIn,
   }), express.json(), (req, res) => {
     seenBody = req.body;
     const upload = (req as any).__codeguardUpload as PendingUpload | undefined;
@@ -100,6 +102,7 @@ test('hands the starter code to the mutation with the upload', async () => {
     receive: async (req) => { req.resume(); return { operations: OPERATIONS, upload: STORED, baseCode: BASE }; },
     remove: async () => {},
     newJobId: () => 'job-1',
+    authenticate: async () => true,
   }), (req, res) => {
     seen = (req as any).__codeguardUpload;
     res.json({ ok: true });
@@ -131,4 +134,20 @@ test('removes starter code sent without a ZIP', async () => {
   await (await post(h.url)).json();
   await settle();
   expect(h.removed).toEqual(['submissions/job-1-base.cpp']);
+});
+
+
+test('an upload from someone not signed in is refused before anything is stored', async () => {
+  let received = false;
+  const h = await app(async () => {
+    received = true;
+    return { operations: OPERATIONS, upload: STORED, baseCode: null };
+  }, true, false);
+
+  const res = await post(h.url);
+
+  expect(res.status).toBe(401);
+  expect((await res.json()).errors[0].extensions.code).toBe('UNAUTHENTICATED');
+  expect(received).toBe(false);
+  expect(h.seen()).toBeNull();
 });

@@ -8,7 +8,7 @@
         redis-cli redis-flush redis-job \
         worker-build hash-shell calibrate \
         api-dev api-build api-logs \
-        gql-health gql-upload gql-status \
+        gql-health gql-upload gql-status create-user login \
         test-unit test-integration lint clean
 
 # Detect Docker network name dynamically
@@ -54,6 +54,10 @@ help:
 	@echo "  make worker-build      Build the hash-worker and ai-worker images"
 	@echo "  make hash-shell        Shell in a fresh hash-worker container (stack env)"
 	@echo "  make calibrate         Precision/recall of the detector on the calibration benchmark"
+	@echo ""
+	@echo "Accounts (there is no sign-up):"
+	@echo "  make create-user EMAIL=<address> [ADMIN=1] [RESET=1]   Make an instructor account (asks for the password)"
+	@echo "  make login EMAIL=<address>   Sign in for gql-upload / gql-status"
 	@echo ""
 	@echo "API Gateway:"
 	@echo "  make api-dev           Start API gateway in dev mode (tsx watch)"
@@ -220,11 +224,34 @@ gql-health:
 	curl -s http://localhost:4000/health | python3 -m json.tool
 
 # One student per top-level folder (or ZIP) of ZIP; BASE is the starter code
+# ── Accounts ─────────────────────────────────────────────────────────────
+
+# Where `make login` keeps the session cookie for gql-upload / gql-status
+COOKIES ?= $(HOME)/.codeguard-session
+
+# Read without echo; piped in, so it is never part of a command line
+create-user:
+ifndef EMAIL
+	$(error Usage: make create-user EMAIL=you@school.edu [ADMIN=1: sees every job] [RESET=1: new password])
+endif
+	@stty -echo 2>/dev/null; printf 'Password for $(EMAIL): '; read -r pw; stty echo 2>/dev/null; echo; \
+	printf '%s' "$$pw" | docker compose exec -T api-gateway node dist/cli/create-user.js \
+	  --email '$(EMAIL)' $(if $(ADMIN),--role admin) $(if $(RESET),--reset)
+
+login:
+ifndef EMAIL
+	$(error Usage: make login EMAIL=you@school.edu)
+endif
+	@stty -echo 2>/dev/null; printf 'Password for $(EMAIL): '; read -r pw; stty echo 2>/dev/null; echo; \
+	CG_EMAIL='$(EMAIL)' CG_PASSWORD="$$pw" python3 -c 'import json, os; print(json.dumps({"query": "mutation ($$e: String!, $$p: String!) { login(email: $$e, password: $$p) { email role } }", "variables": {"e": os.environ["CG_EMAIL"], "p": os.environ["CG_PASSWORD"]}}))' \
+	| (umask 077 && curl -s -c '$(COOKIES)' -H 'Content-Type: application/json' --data @- http://localhost:4000/graphql) \
+	| python3 -m json.tool
+
 gql-upload:
 ifndef ZIP
 	$(error Usage: make gql-upload ZIP=/path/to/file.zip [BASE=/path/to/starter.zip|.cpp])
 endif
-	curl -s -X POST http://localhost:4000/graphql \
+	curl -s -b '$(COOKIES)' -X POST http://localhost:4000/graphql \
 	  -F 'operations={"query":"mutation U { uploadSubmissions { jobId status message } }"}' \
 	  -F "file=@$(ZIP);type=application/zip" \
 	  $(if $(BASE),-F "baseCode=@$(BASE)") | python3 -m json.tool
@@ -233,7 +260,7 @@ gql-status:
 ifndef J
 	$(error Usage: make gql-status J=<job-id>)
 endif
-	curl -s -X POST http://localhost:4000/graphql \
+	curl -s -b '$(COOKIES)' -X POST http://localhost:4000/graphql \
 	  -H "Content-Type: application/json" \
 	  -d '{"query": "query { jobStatus(jobId: \"$(J)\") { jobId status progress message updatedAt } }"}' | \
 	  python3 -m json.tool

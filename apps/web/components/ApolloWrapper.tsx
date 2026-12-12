@@ -21,6 +21,7 @@ function getApolloClient() {
 
   const httpLink = new HttpLink({
     uri: process.env.NEXT_PUBLIC_API_URL || "http://localhost:4000/graphql",
+    credentials: "include",   // the session cookie
     fetch: async (uri, options) => {
       try {
         return await fetch(uri, options);

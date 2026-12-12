@@ -1,6 +1,7 @@
 import type { Metadata } from "next";
 import "./globals.css";
 import ApolloWrapper from "../components/ApolloWrapper";
+import RequireAuth from "../components/RequireAuth";
 
 export const metadata: Metadata = {
   title: "CodeGuard | Code Forensics",
@@ -15,7 +16,9 @@ export default function RootLayout({
   return (
     <html lang="en">
       <body className="bg-black text-zinc-100 antialiased">
-        <ApolloWrapper>{children}</ApolloWrapper>
+        <ApolloWrapper>
+          <RequireAuth>{children}</RequireAuth>
+        </ApolloWrapper>
       </body>
     </html>
   );

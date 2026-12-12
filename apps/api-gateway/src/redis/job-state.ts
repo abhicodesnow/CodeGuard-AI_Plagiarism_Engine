@@ -16,6 +16,8 @@ export interface JobStatusRecord {
   message:    string;
   updated_at: string;
   created_at?: string;
+  /** Id of the user who uploaded the job; absent on jobs from before sign-in existed (admins only) */
+  owner?:      string;
   // Set along the way by the workers (absent until then)
   label?:               string;
   total_files?:         string;
@@ -49,9 +51,11 @@ export interface JobPairRecord {
   isFallback:         boolean | null;
 }
 
+/** ``owner``: id of the user who uploaded the job; only they (and admins) see it. */
 export async function initJobStatus(
   jobId: string,
-  label?: string,
+  label: string | undefined,
+  owner: string,
 ): Promise<void> {
   const redis = getRedisClient();
   const key   = REDIS_KEYS.jobStatus(jobId);
@@ -66,6 +70,7 @@ export async function initJobStatus(
     message:    label ? `Job "${label}" queued` : 'Job queued for processing',
     updated_at: now,
     created_at: now,
+    owner,
     ...(label ? { label } : {}),
   });
 

@@ -16,6 +16,11 @@ const minioClient = new Client({
 const REPORTS_BUCKET =
   process.env.MINIO_BUCKET_REPORTS || process.env.MINIO_BUCKET || 'codeguard-reports';
 
+// Asked whether the visitor may see the job: the gateway owns that rule (only
+// the uploader, or an admin). From inside Docker it is http://api-gateway:4000.
+const GATEWAY_URL =
+  process.env.GATEWAY_INTERNAL_URL || process.env.NEXT_PUBLIC_API_URL || 'http://localhost:4000/graphql';
+
 // Job ids are UUIDs and pair ids short hex digests; this also keeps the object
 // key inside reports/{jobId}/ (no "/", no "..").
 const SAFE_ID = /^[A-Za-z0-9_-]{1,128}$/;
@@ -27,14 +32,39 @@ function json(body: unknown, status: number) {
   });
 }
 
+/** 'yes', or why not: the visitor isn't signed in, or the job isn't theirs (or doesn't exist). */
+async function access(req: NextRequest, jobId: string): Promise<'yes' | 'signed-out' | 'not-found'> {
+  const res = await fetch(GATEWAY_URL, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', cookie: req.headers.get('cookie') ?? '' },
+    body: JSON.stringify({
+      query: 'query ($id: ID!) { jobStatus(jobId: $id) { jobId } }',
+      variables: { id: jobId },
+    }),
+    cache: 'no-store',
+  });
+  const body = await res.json();
+  if (body?.errors?.some((e: any) => e?.extensions?.code === 'UNAUTHENTICATED')) return 'signed-out';
+  return body?.data?.jobStatus ? 'yes' : 'not-found';
+}
+
 export async function GET(
-  _req: NextRequest,
+  req: NextRequest,
   { params }: { params: { jobId: string; pairId: string } }
 ) {
   const { jobId, pairId } = params;
   if (!SAFE_ID.test(jobId) || !SAFE_ID.test(pairId)) {
     return json({ error: 'Invalid job or pair id' }, 400);
   }
+  let allowed: Awaited<ReturnType<typeof access>>;
+  try {
+    allowed = await access(req, jobId);
+  } catch (error) {
+    console.error('Error asking the gateway about job access:', error);
+    return json({ error: "Can't check access to this report" }, 502);
+  }
+  if (allowed === 'signed-out') return json({ error: 'Sign in to see reports' }, 401);
+  if (allowed === 'not-found') return json({ error: 'Report not found' }, 404);
   const objectName = `reports/${jobId}/${pairId}.json`;
 
   try {

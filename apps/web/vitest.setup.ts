@@ -5,7 +5,7 @@ class ResizeObserverMock {
   disconnect() {}
 }
 global.ResizeObserver = ResizeObserverMock as any;
-window.ResizeObserver = ResizeObserverMock as any;
+if (typeof window !== 'undefined') window.ResizeObserver = ResizeObserverMock as any;
 class DOMMatrixReadOnly {
   m11() {} m12() {} m13() {} m14() {}
   m21() {} m22() {} m23() {} m24() {}
@@ -13,6 +13,6 @@ class DOMMatrixReadOnly {
   m41() {} m42() {} m43() {} m44() {}
 }
 global.DOMMatrixReadOnly = DOMMatrixReadOnly as any;
-window.DOMMatrixReadOnly = DOMMatrixReadOnly as any;
+if (typeof window !== 'undefined') window.DOMMatrixReadOnly = DOMMatrixReadOnly as any;
 global.DOMMatrix = DOMMatrixReadOnly as any;
-window.DOMMatrix = DOMMatrixReadOnly as any;
+if (typeof window !== 'undefined') window.DOMMatrix = DOMMatrixReadOnly as any;
