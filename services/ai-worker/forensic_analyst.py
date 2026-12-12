@@ -116,14 +116,21 @@ _MAX_RETRY_AFTER_S = 60.0
 RATE_LIMIT_BUDGET_S = 300.0
 
 
-def _backoff(attempt: int, exc: Exception | None = None) -> float:
-    """Seconds to wait before the next try: the server's Retry-After when it sent one."""
+def _retry_after(exc: Exception | None) -> float | None:
+    """The server's Retry-After in seconds, if it sent one."""
     response = getattr(exc, "response", None)
     try:
-        after = float(response.headers.get("retry-after"))  # type: ignore[union-attr]
-        return min(_MAX_RETRY_AFTER_S, max(0.0, after)) + random.uniform(0, 1)
+        return max(0.0, float(response.headers.get("retry-after")))  # type: ignore[union-attr]
     except (AttributeError, TypeError, ValueError):
+        return None
+
+
+def _backoff(attempt: int, exc: Exception | None = None) -> float:
+    """Seconds to wait before the next try: the server's Retry-After when it sent one."""
+    after = _retry_after(exc)
+    if after is None:
         return (2 ** attempt) + random.uniform(0, 1)
+    return min(_MAX_RETRY_AFTER_S, after) + random.uniform(0, 1)
 
 @dataclass
 class PairInput:
@@ -211,6 +218,9 @@ class ForensicAnalyst:
 
                 except openai.RateLimitError as e:
                     last_error = e
+                    after = _retry_after(e)
+                    if after is not None and rate_limited_s + after > RATE_LIMIT_BUDGET_S:
+                        break                 # e.g. a daily quota: waiting can't help, report it now
                     wait = _backoff(attempt, e)
                     if rate_limited_s + wait <= RATE_LIMIT_BUDGET_S:
                         rate_limited_s += wait
@@ -240,8 +250,10 @@ class ForensicAnalyst:
                     logger.warning("LLM call failed (model=%s): %s | pair=%s", self.model, e, pair.pair_id)
                     return self._fallback_report(pair.pair_id, str(e))
 
-            logger.warning("LLM call failed after %d attempts (model=%s): %s | pair=%s",
-                           self.max_retries, self.model, last_error, pair.pair_id)
+            logger.warning("LLM call gave up (model=%s): %s | pair=%s",
+                           self.model, last_error, pair.pair_id)
+            if isinstance(last_error, openai.RateLimitError):
+                return self._fallback_report(pair.pair_id, "the LLM's quota is used up for now")
             return self._fallback_report(pair.pair_id, "max retries exceeded")
 
     def _build_prompt(self, pair: PairInput) -> list[dict[str, str]]:

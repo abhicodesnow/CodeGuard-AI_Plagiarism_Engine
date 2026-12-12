@@ -161,6 +161,23 @@ async def test_rate_limit_waits_as_long_as_the_server_asks(analyst, base_pair, c
     assert "tokens per minute exceeded" in caplog.text      # the giving-up warning says why
 
 @pytest.mark.asyncio
+async def test_a_wait_longer_than_the_budget_gives_up_at_once(analyst, base_pair, caplog):
+    # A daily quota: "try again in 10m47s". Waiting can't help, so don't
+    response = httpx.Response(429, headers={"retry-after": "647"}, request=httpx.Request("POST", "http://test"))
+    create = analyst.openai_client.chat.completions.create
+    create.side_effect = openai.RateLimitError("tokens per day (TPD) exceeded", response=response, body=None)
+
+    with patch("asyncio.sleep", new_callable=AsyncMock) as mock_sleep:
+        report = await analyst.analyse(base_pair)
+
+    assert create.call_count == 1
+    mock_sleep.assert_not_called()
+    assert report.is_fallback is True
+    assert "quota is used up" in report.evidence_summary
+    assert "tokens per day (TPD) exceeded" in caplog.text
+
+
+@pytest.mark.asyncio
 async def test_rate_limits_slow_the_pair_down_instead_of_failing_it(analyst, base_pair):
     response = httpx.Response(429, headers={"retry-after": "15"}, request=httpx.Request("POST", "http://test"))
     limited = openai.RateLimitError("tokens per minute exceeded", response=response, body=None)
